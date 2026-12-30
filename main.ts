@@ -1,3 +1,4 @@
+import { Destination, Group, RenderHost } from './render';
 import {
 	App,
 	Plugin,
@@ -151,15 +152,25 @@ interface VirtualFooterSettings {
 	debugEmbedCanvas?: boolean;
 }
 
-/**
- * Extends HTMLElement to associate an Obsidian Component for lifecycle management.
- * This allows Obsidian to manage resources tied to the DOM element.
- */
-interface HTMLElementWithComponent extends HTMLElement {
-	/** The Obsidian Component associated with this HTML element. */
-	component?: Component;
-	/** The MutationObserver for monitoring style changes. */
-	observer?: MutationObserver;
+type Match = { rule: Rule; contentText: string; index: number };
+type SidebarContent = { content: string; sourcePath: string; revision?: number };
+type EmbedContext = 'embed' | 'canvas' | 'popover';
+
+interface ViewRender {
+	pending?: Promise<Match[]>;
+	host: RenderHost;
+	file: TFile;
+	mode: unknown;
+	source: unknown;
+	popover: boolean;
+	revision?: number;
+}
+
+interface EmbedRender {
+	host: RenderHost;
+	context: EmbedContext;
+	editing: boolean;
+	revision?: number;
 }
 
 // --- Constants ---
@@ -297,12 +308,13 @@ export class MultiSuggest extends AbstractInputSuggest<string> {
 export class VirtualContentView extends ItemView {
 	plugin: VirtualFooterPlugin;
 	viewContent: HTMLElement | null = null;
-	component: Component = new Component();
-	private contentProvider: () => { content: string, sourcePath: string } | null;
+	private component: Component | undefined = undefined;
+	private previous: SidebarContent | null | undefined = undefined;
+	private contentProvider: () => SidebarContent | null;
 	private viewId: string;
 	private tabName: string;
 
-	constructor(leaf: WorkspaceLeaf, plugin: VirtualFooterPlugin, viewId: string, tabName: string, contentProvider: () => { content: string, sourcePath: string } | null) {
+	constructor(leaf: WorkspaceLeaf, plugin: VirtualFooterPlugin, viewId: string, tabName: string, contentProvider: () => SidebarContent | null) {
 		super(leaf);
 		this.plugin = plugin;
 		this.viewId = viewId;
@@ -323,36 +335,39 @@ export class VirtualContentView extends ItemView {
 	}
 
 	protected async onOpen(): Promise<void> {
-		this.component = new Component();
-		this.component.load();
-
-		const container = this.containerEl.children[1];
-		container.empty();
-		this.viewContent = container.createDiv({ cls: 'virtual-content-sidebar-view' });
 		this.update();
 	}
 
-
-
 	protected async onClose(): Promise<void> {
-		this.component.unload();
+		if (this.component) this.removeChild(this.component);
+		this.component = undefined;
+		this.previous = undefined;
+		this.viewContent?.remove();
+		this.viewContent = null;
 	}
 
 	update() {
-		if (!this.viewContent) return;
-
-		// Clean up previous content and component
-		this.viewContent.empty();
-		this.component.unload();
-		this.component = new Component();
-		this.component.load();
-
 		const data = this.contentProvider();
-		if (data && data.content && data.content.trim() !== '') {
-			void MarkdownRenderer.render(this.app, data.content, this.viewContent, data.sourcePath, this.component);
-			this.plugin.attachInternalLinkHandlers(this.viewContent, data.sourcePath, this.component);
+		if (this.component && this.previous?.content === data?.content &&
+			this.previous?.sourcePath === data?.sourcePath && this.previous?.revision === data?.revision) return;
+		if (this.component) this.removeChild(this.component);
+		this.previous = data;
+		const component = this.component = this.addChild(new Component());
+		// Isolate in-flight renders: an old renderer can only write to its detached node.
+		const container = this.contentEl;
+		container.empty();
+		const content = this.viewContent = container.createDiv({ cls: 'virtual-content-sidebar-view' });
+		if (data?.content.trim()) {
+			this.plugin.attachInternalLinkHandlers(content, data.sourcePath, component);
+			void MarkdownRenderer.render(this.app, data.content, content, data.sourcePath, component).catch(error => {
+				if (this.component !== component) return;
+				this.removeChild(component);
+				this.component = undefined;
+				content.remove();
+				console.error('VirtualContent: Failed to render sidebar', error);
+			});
 		} else {
-			this.viewContent.createEl('p', {
+			content.createEl('p', {
 				text: 'No virtual content to display for the current note.',
 				cls: 'virtual-content-sidebar-empty'
 			});
@@ -368,35 +383,38 @@ export class VirtualContentView extends ItemView {
  */
 export default class VirtualFooterPlugin extends Plugin {
 	settings: VirtualFooterSettings = DEFAULT_SETTINGS;
-	private sectionRenders = new WeakMap<MarkdownView, Map<number, Component>>();
-	private sectionRefreshes = new WeakMap<MarkdownView, object>();
-	private viewRenders = new Map<MarkdownView, { path: string; mode: unknown; source: unknown; component: Component }>();
+	private viewRenders = new Map<MarkdownView, ViewRender>();
+	private embedRenders = new Map<HTMLElement, EmbedRender>();
+	private metadataRevisions = new WeakMap<TFile, number>();
+	private sidebarRequest = 0;
+	private disposed = false;
+	private refreshQueued = false;
+	private refreshAll = false;
+	private popoverTimer: number | undefined = undefined;
 
-	private isCurrentRender(view: MarkdownView, render: { path: string; mode: unknown; source: unknown; component: Component }): boolean {
-		const state = view.getState();
-		return this.viewRenders.get(view) === render && view.containerEl.isConnected &&
-			view.file?.path === render.path && state.mode === render.mode && state.source === render.source;
+	private isCurrentRender(view: MarkdownView, render: ViewRender): boolean {
+		return !this.disposed && this.viewRenders.get(view) === render &&
+			view.file === render.file && view.file?.path === render.host.path &&
+			render.popover === this.isInPopover(view);
 	}
 
 	private cancelViewRender(view: MarkdownView): void {
 		const render = this.viewRenders.get(view);
-		this.viewRenders.delete(view);
-		render?.component.unload();
+		if (render) view.removeChild(render.host);
 	}
+
 	private initialLayoutReadyProcessed = false;
-	private lastSidebarContent: { content: string, sourcePath: string } | null = null;
-	private lastSeparateTabContents: Map<string, { content: string, sourcePath: string }> = new Map();
-	private lastHoveredLink: HTMLElement | null = null;
+	private lastSidebarContent: SidebarContent | null = null;
+	private lastSeparateTabContents: Map<string, SidebarContent> = new Map();
 	private popoverObserver: MutationObserver | null = null;
 	private canvasObserver: MutationObserver | null = null;
-	private sectionHeaderScrollRefreshTimeout: number | null = null;
 	private embedObservers: WeakMap<MarkdownView, MutationObserver> = new WeakMap();
 	private embedRefreshTimeouts: WeakMap<MarkdownView, number> = new WeakMap();
-	private embedLastScanByView: WeakMap<MarkdownView, { filePath: string; time: number }> = new WeakMap();
 	private footerPaddingObservers: WeakMap<MarkdownView, ResizeObserver> = new WeakMap();
-	private livePreviewFooterStyleApplied: WeakMap<MarkdownView, boolean> = new WeakMap();
+	private editorStyles = new WeakMap<MarkdownView, { content: HTMLElement; container: HTMLElement }>();
 	private canvasRefreshTimeout: number | null = null;
 	private canvasRefreshInProgress = false;
+	private canvasRefreshPending = false;
 	private canvasInteractionHandler: ((event: Event) => void) | null = null;
 
 	private getActiveFileForVirtualContent(): TFile | null {
@@ -413,34 +431,25 @@ export default class VirtualFooterPlugin extends Plugin {
 		return activeDocument;
 	}
 
-	private async processSidebarContentForFilePath(filePath: string): Promise<void> {
-		const applicableRulesWithContent = await this._getApplicableRulesAndContent(filePath);
-		const contentSeparator = "\n\n";
-		let combinedSidebarText = "";
+	private updateSidebar(filePath: string, matches: Match[], revision?: number): void {
+		const combined: string[] = [];
 		this.lastSeparateTabContents.clear();
-
-		for (const { rule, contentText, index } of applicableRulesWithContent) {
-			if (!contentText || contentText.trim() === "" || rule.renderLocation !== RenderLocation.Sidebar) {
-				continue;
-			}
-
+		for (const { rule, contentText, index } of matches) {
+			if (!contentText.trim() || rule.renderLocation !== RenderLocation.Sidebar) continue;
 			if (rule.showInSeparateTab) {
-				const viewId = this.getSeparateViewId(index);
-				const existingContent = this.lastSeparateTabContents.get(viewId)?.content || "";
-				this.lastSeparateTabContents.set(viewId, {
-					content: (existingContent ? existingContent + contentSeparator : "") + contentText,
-					sourcePath: filePath
+				this.lastSeparateTabContents.set(this.getSeparateViewId(index), {
+					content: contentText, sourcePath: filePath, revision
 				});
 			} else {
-				combinedSidebarText += (combinedSidebarText ? contentSeparator : "") + contentText;
+				combined.push(contentText);
 			}
 		}
-
-		this.lastSidebarContent = { content: combinedSidebarText, sourcePath: filePath };
+		this.lastSidebarContent = { content: combined.join("\n\n"), sourcePath: filePath, revision };
 		this.updateAllSidebarViews();
 	}
 
 	private async processNonMarkdownActiveFile(): Promise<void> {
+		const request = ++this.sidebarRequest;
 		const activeFile = this.getActiveFileForVirtualContent();
 		if (!activeFile) {
 			if (!this.settings.refreshOnFileOpen || this.app.workspace.getLeavesOfType('markdown').length === 0) {
@@ -450,8 +459,15 @@ export default class VirtualFooterPlugin extends Plugin {
 			}
 			return;
 		}
+		const path = activeFile.path;
+		const matches = await this._getApplicableRulesAndContent(path);
+		if (request === this.sidebarRequest && !this.disposed && this.getActiveFileForVirtualContent()?.path === path) {
+			this.updateSidebar(path, matches, this.revision(activeFile));
+		}
+	}
 
-		await this.processSidebarContentForFilePath(activeFile.path);
+	private revision(file: TFile): number | undefined {
+		return this.settings.refreshOnMetadataChange ? this.metadataRevisions.get(file) : undefined;
 	}
 
 	private logEmbedCanvasDebug(message: string, data?: Record<string, unknown>): void {
@@ -469,8 +485,9 @@ export default class VirtualFooterPlugin extends Plugin {
 	 * Called when the plugin is loaded.
 	 */
 	async onload() {
-			await this.loadSettings();
-			this.addSettingTab(new VirtualFooterSettingTab(this.app, this));
+		await this.loadSettings();
+		if (this.disposed) return;
+		this.addSettingTab(new VirtualFooterSettingTab(this.app, this));
 
 		this.registerView(
 			VIRTUAL_CONTENT_VIEW_TYPE,
@@ -501,153 +518,58 @@ export default class VirtualFooterPlugin extends Plugin {
 
 		const activeDocument = this.getActiveDocument();
 
-		// Define event handlers
-		const handleViewUpdate = () => {
-			for (const [view, render] of this.viewRenders) {
-				if (!this.isCurrentRender(view, render)) this.cancelViewRender(view);
+		const refresh = () => this.scheduleRefresh();
+		this.registerEvent(this.app.workspace.on('file-open', refresh));
+		this.registerEvent(this.app.workspace.on('layout-change', refresh));
+		this.registerEvent(this.app.workspace.on('active-leaf-change', () => {
+			if (this.settings.refreshOnFileOpen) refresh();
+		}));
+
+		this.registerEvent(this.app.metadataCache.on('changed', file => {
+			if (this.settings.refreshOnMetadataChange && (
+				file === this.getActiveFileForVirtualContent() ||
+				Array.from(this.viewRenders.values()).some(render => render.file === file) ||
+				Array.from(this.embedRenders.values()).some(render => render.host.path === file.path)
+			)) {
+				// A layout notification can arrive after mtime changes but before indexing finishes.
+				this.metadataRevisions.set(file, (this.metadataRevisions.get(file) ?? 0) + 1);
+				this.scheduleRefresh(true);
 			}
-			// Always trigger an update if the layout is ready.
-			// Used for file-open and layout-change.
-			if (this.initialLayoutReadyProcessed) {
-				this.handleActiveViewChange();
-			}
-		};
+		}));
 
-		const handleFocusChange = () => {
-			// This is the "focus change" or "switching files" part, conditional on the setting.
-			// Used for active-leaf-change.
-			if (this.settings.refreshOnFileOpen && this.initialLayoutReadyProcessed) {
-				this.handleActiveViewChange();
-			}
-		};
-
-		// Register event listeners
-		this.registerEvent(
-			this.app.workspace.on('file-open', handleViewUpdate)
-		);
-		this.registerEvent(
-			this.app.workspace.on('layout-change', handleViewUpdate)
-		);
-		this.registerEvent(
-			this.app.workspace.on('active-leaf-change', handleFocusChange)
-		);
-
-		// Listen for metadata changes on the current file
-		this.registerEvent(
-			this.app.metadataCache.on('changed', (file) => {
-				// Only refresh if the metadata change setting is enabled
-				if (this.settings.refreshOnMetadataChange && this.initialLayoutReadyProcessed) {
-					const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-					// Only refresh if the changed file is the currently active one
-					if (activeView && activeView.file && file.path === activeView.file.path) {
-						this.handleActiveViewChange();
-					}
-				}
-			})
-		);
-
-		// Listen for hover events to detect when popovers are created
-		this.registerDomEvent(activeDocument, 'mouseover', (event: MouseEvent) => {
-			const target = event.target as HTMLElement;
-			// Check if the target is a link that could trigger a popover
-			if (target.matches('a.internal-link, .internal-link a, [data-href]')) {
-				// Store the last hovered link for popover file path extraction
-				this.lastHoveredLink = target;
-				// Delay to allow popover to be created
-				window.setTimeout(() => { void this.processPopoverViews(); }, 100);
-			}
-		});
-
-		const handleSectionCollapseClick = (event: MouseEvent) => {
-			const target = event.target as HTMLElement;
-			const collapseIndicator = target.closest('.heading-collapse-indicator, .cm-fold-indicator, .collapse-indicator');
-			const sectionHeaderTarget = collapseIndicator ? this.getConfiguredSectionHeaderCollapseTarget(collapseIndicator) : null;
-			if (
-				collapseIndicator?.closest('.markdown-preview-view') &&
-				sectionHeaderTarget
-			) {
-				window.setTimeout(() => {
-					const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-					if (activeView) {
-						void this.refreshSectionHeaderContent(activeView, true, sectionHeaderTarget);
-					}
-				}, 150);
+		const sourceChanged = (file: { path: string }, oldPath?: string) => {
+			if (this.settings.rules.some(rule => rule.enabled && rule.contentSource === ContentSource.File &&
+				rule.footerFilePath && (rule.footerFilePath === file.path || rule.footerFilePath === oldPath))) {
+				this.scheduleRefresh(true);
 			}
 		};
-		activeDocument.addEventListener('click', handleSectionCollapseClick, true);
-		this.register(() => activeDocument.removeEventListener('click', handleSectionCollapseClick, true));
+		this.registerEvent(this.app.vault.on('modify', sourceChanged));
+		this.registerEvent(this.app.vault.on('create', sourceChanged));
+		this.registerEvent(this.app.vault.on('delete', sourceChanged));
+		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+			sourceChanged(file, oldPath);
+			if (Array.from(this.viewRenders.values()).some(render => render.file === file)) refresh();
+		}));
 
-		this.registerDomEvent(activeDocument, 'scroll', (event: Event) => {
-			const target = event.target as HTMLElement;
-			if (!target.closest?.('.markdown-preview-view')) {
-				return;
-			}
-			if (this.sectionHeaderScrollRefreshTimeout !== null) {
-				window.clearTimeout(this.sectionHeaderScrollRefreshTimeout);
-			}
-			this.sectionHeaderScrollRefreshTimeout = window.setTimeout(() => {
-				this.sectionHeaderScrollRefreshTimeout = null;
-				const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-				if (activeView) {
-					void this.refreshSectionHeaderContent(activeView, false);
-				}
-			}, 250);
-		}, true);
-
-		// Listen for clicks to detect when popovers might switch to editing mode
-		this.registerDomEvent(activeDocument, 'click', (event: MouseEvent) => {
-			const target = event.target as HTMLElement;
-			// Check if the click is within a popover
-			const popover = target.closest('.popover.hover-popover');
-			if (popover) {
-				//console.log("VirtualContent: Click detected in popover, checking for mode change");
-				// Delay to allow any mode changes to complete
-				window.setTimeout(() => { void this.processPopoverViews(); }, 150);
+		this.registerDomEvent(activeDocument, 'mouseover', event => {
+			if ((event.target as Element).matches?.('a.internal-link, .internal-link a, [data-href]')) {
+				this.queuePopovers(100);
 			}
 		});
-
-		// Also listen for DOM mutations to catch dynamically created popovers
-		this.popoverObserver = new MutationObserver((mutations) => {
-			for (const mutation of mutations) {
-				if (mutation.type === 'childList') {
-					mutation.addedNodes.forEach(node => {
-						if (node.instanceOf(HTMLElement)) {
-							// Check if a popover was added
-							if (node.classList.contains('popover') && node.classList.contains('hover-popover')) {
-								//console.log("VirtualContent: Popover created, processing views");
-								// Small delay to ensure the popover content is fully loaded
-								window.setTimeout(() => { void this.processPopoverViews(); }, 50);
-							}
-							// Also check for popovers added within other elements
-							const popovers = node.querySelectorAll('.popover.hover-popover');
-							if (popovers.length > 0) {
-								//console.log("VirtualContent: Popover(s) found in added content, processing views");
-								window.setTimeout(() => { void this.processPopoverViews(); }, 50);
-							}
-						}
-					});
-				}
-				// Listen for attribute changes that might indicate mode switching in popovers
-				if (mutation.type === 'attributes' && mutation.target.instanceOf(HTMLElement)) {
-					const target = mutation.target;
-					// Check if this is a popover that gained or lost the is-editing class
-					if (target.classList.contains('popover') && target.classList.contains('hover-popover')) {
-						if (mutation.attributeName === 'class') {
-							//console.log(`VirtualContent: Popover mode changed, is-editing: ${target.classList.contains('is-editing')}`);
-							//setTimeout(() => {this.processPopoverViews();}, 100); // Slightly longer delay for mode changes
-						}
-					}
-				}
-			}
+		this.registerDomEvent(activeDocument, 'click', event => {
+			if ((event.target as Element).closest?.('.popover.hover-popover')) this.queuePopovers(150);
 		});
 
-		// Observe the entire document for popover creation
-		if (this.popoverObserver) {
-			this.popoverObserver.observe(activeDocument.body, {
-				childList: true,
-				subtree: true
-			});
-		}
+		// Popovers and canvas cards have no MarkdownView to own their components.
+		this.popoverObserver = new MutationObserver(records => {
+			if (this.embedRenders.size && records.some(record => record.removedNodes.length)) {
+				this.pruneEmbeds();
+			}
+			if (records.some(record => Array.from(record.addedNodes).some(node =>
+				node.instanceOf(HTMLElement) && (node.matches('.popover.hover-popover') ||
+					node.querySelector('.popover.hover-popover'))))) this.queuePopovers(50);
+		});
+		this.popoverObserver.observe(activeDocument.body, { childList: true, subtree: true });
 
 		if (this.settings.enableCanvasRendering) {
 			// Observe the document for canvas node updates
@@ -690,133 +612,82 @@ export default class VirtualFooterPlugin extends Plugin {
 			this.registerDomEvent(activeDocument, 'pointerup', this.canvasInteractionHandler, true);
 		}
 
-		// Initial processing for any currently active view, once layout is ready
 		this.app.workspace.onLayoutReady(() => {
-			if (!this.initialLayoutReadyProcessed) {
-				this.handleActiveViewChange(); // Process the initially open view
-				this.initialLayoutReadyProcessed = true;
-			}
+			if (this.disposed) return;
+			this.initialLayoutReadyProcessed = true;
+			this.scheduleRefresh(true);
 		});
 	}
 
-	/**
-	 * Called when the plugin is unloaded.
-	 * Cleans up all injected content and observers.
-	 */
 	onunload() {
+		this.disposed = true;
 		this.popoverObserver?.disconnect();
 		this.canvasObserver?.disconnect();
-		this.clearAllViewsDynamicContent();
-
-		// Clean up any remaining DOM elements and components directly
-		const activeDocument = this.getActiveDocument();
-		activeDocument.querySelectorAll(`.${CSS_DYNAMIC_CONTENT_ELEMENT}`).forEach(el => {
-			const componentHolder = el as HTMLElementWithComponent;
-			if (componentHolder.component) {
-				componentHolder.component.unload();
-			}
-			el.remove();
-		});
-
-		// Remove custom CSS classes applied for styling
-		activeDocument.querySelectorAll(`.${CSS_VIRTUAL_FOOTER_CM_PADDING}`).forEach(el => el.classList.remove(CSS_VIRTUAL_FOOTER_CM_PADDING));
-		activeDocument.querySelectorAll(`.${CSS_VIRTUAL_FOOTER_REMOVE_FLEX}`).forEach(el => el.classList.remove(CSS_VIRTUAL_FOOTER_REMOVE_FLEX));
-
-		// Include pending renders in closed or auxiliary views during unload.
+		window.clearTimeout(this.popoverTimer);
+		if (this.canvasRefreshTimeout !== null) window.clearTimeout(this.canvasRefreshTimeout);
 		for (const view of this.viewRenders.keys()) this.cancelViewRender(view);
-		this.embedObservers = new WeakMap();
-		this.embedRefreshTimeouts = new WeakMap();
-		if (this.canvasRefreshTimeout !== null) {
-			window.clearTimeout(this.canvasRefreshTimeout);
-		}
-		this.canvasRefreshTimeout = null;
-		this.canvasRefreshInProgress = false;
-		this.canvasInteractionHandler = null;
+		for (const container of this.embedRenders.keys()) this.removeEmbed(container);
 	}
 
-	/**
-	 * Handles changes to the active Markdown view, triggering content processing.
-	 */
-	private handleActiveViewChange = () => {
-		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-		if (activeView?.file) {
-			void this._processView(activeView);
-			return;
-		}
-		void this.processNonMarkdownActiveFile();
-	}
-
-	/**
-	 * Checks if a MarkdownView is displayed within a popover (hover preview).
-	 * @param view The MarkdownView to check.
-	 * @returns True if the view is in a popover, false otherwise.
-	 */
-	private isInPopover(view: MarkdownView): boolean {
-		// Check if the view's container element is within a popover
-		let element: HTMLElement | null = view.containerEl;
-		
-		// Debug: Log the container element and its classes
-		//console.log("VirtualContent: Checking popover for view container:", view.containerEl.className);
-		
-		while (element) {
-			// Check for popover classes
-			if (element.classList.contains('popover') && element.classList.contains('hover-popover')) {
-				//console.log("VirtualContent: Found popover via direct popover classes");
-				return true;
+	// Obsidian often emits file-open, focus and layout-change in the same turn.
+	public scheduleRefresh(all = false): void {
+		if (!this.initialLayoutReadyProcessed || this.disposed) return;
+		this.refreshAll ||= all;
+		if (this.refreshQueued) return;
+		this.refreshQueued = true;
+		queueMicrotask(() => {
+			this.refreshQueued = false;
+			if (this.disposed) return;
+			const refreshAll = this.refreshAll;
+			this.refreshAll = false;
+			const workspace = this.app.workspace;
+			const active = workspace.getActiveViewOfType(MarkdownView);
+			const views = new Set(workspace.getLeavesOfType('markdown').map(leaf => leaf.view));
+			if (active) views.add(active);
+			for (const [view, render] of this.viewRenders) {
+				if (!views.has(view) || !this.isCurrentRender(view, render)) this.cancelViewRender(view);
 			}
-			// Also check for markdown-embed class which indicates an embedded view (often in popovers)
-			if (element.classList.contains('markdown-embed')) {
-				// console.log("VirtualContent: Found markdown-embed, checking for parent popover");
-				// If it's a markdown-embed, check if it's inside a popover
-				let parent = element.parentElement;
-				while (parent) {
-					if (parent.classList.contains('popover') && parent.classList.contains('hover-popover')) {
-						// console.log("VirtualContent: Found popover via markdown-embed parent");
-						return true;
-					}
-					parent = parent.parentElement;
+			for (const view of views) {
+				if (!(view instanceof MarkdownView) || !view.file) continue;
+				const render = this.viewRenders.get(view);
+				const state = view.getState();
+				if (refreshAll || active === view || !render || state.mode !== render.mode || state.source !== render.source) {
+					void this._processView(view, refreshAll);
 				}
 			}
-			element = element.parentElement;
-		}
-		//console.log("VirtualContent: Not a popover view");
-		return false;
+			if (!active?.file) void this.processNonMarkdownActiveFile();
+			this.pruneEmbeds();
+			if (refreshAll) this.processPopoverViews();
+			this.queueCanvasEmbedRefresh();
+		});
 	}
 
-	/**
-	 * Processes any popover views that might be open but haven't been processed yet.
-	 */
+	private isInPopover(view: MarkdownView): boolean {
+		return !!view.containerEl.closest('.popover.hover-popover');
+	}
+
+	private queuePopovers(delay: number): void {
+		window.clearTimeout(this.popoverTimer);
+		this.popoverTimer = window.setTimeout(() => this.processPopoverViews(), delay);
+	}
+
 	private processPopoverViews(): void {
-		// Find all popover elements in the DOM
-		const activeDocument = this.getActiveDocument();
-		const popovers = activeDocument.querySelectorAll('.popover.hover-popover');
-		
-		popovers.forEach(popover => {
-			// Look for markdown views within each popover
-			const markdownEmbed = popover.querySelector('.markdown-embed');
-			if (markdownEmbed) {
-				//console.log("VirtualContent: Found markdown-embed in popover, processing directly");
-				// Process the popover content directly
-				this.processPopoverDirectly(popover as HTMLElement);
-			}
-		});
+		for (const popover of this.getActiveDocument().querySelectorAll('.popover.hover-popover')) {
+			const embed = popover.querySelector<HTMLElement>('.markdown-embed');
+			if (!embed) continue;
+			const title = popover.querySelector('.inline-title')?.textContent?.trim();
+			const path = this.extractPathFromElement(embed) ||
+				(title && this.resolveFirstPathCandidate([title, title + '.md']));
+			if (path) void this.processEmbedContainer(embed, path, rule => rule.showInPopover !== false, 'popover');
+			else this.removeEmbed(embed);
+		}
 	}
 
 	private queueEmbedRefresh(view: MarkdownView): void {
 		if (!this.settings.enableEmbedRendering) {
 			return;
 		}
-		const existingTimeout = this.embedRefreshTimeouts.get(view);
-		if (existingTimeout) {
-			window.clearTimeout(existingTimeout);
-		}
-		const currentPath = view.file?.path;
-		if (currentPath) {
-			const lastScan = this.embedLastScanByView.get(view);
-			if (lastScan && lastScan.filePath === currentPath && Date.now() - lastScan.time < 750) {
-				return;
-			}
-		}
+		if (this.embedRefreshTimeouts.has(view)) return;
 		const timeout = window.setTimeout(() => {
 			this.embedRefreshTimeouts.delete(view);
 			void this.processEmbedsInView(view);
@@ -825,25 +696,28 @@ export default class VirtualFooterPlugin extends Plugin {
 	}
 
 	private queueCanvasEmbedRefresh(): void {
-		if (!this.settings.enableCanvasRendering) {
+		if (this.disposed || !this.settings.enableCanvasRendering) {
 			return;
 		}
 		if (!this.isCanvasActive()) {
 			return;
 		}
-		if (this.canvasRefreshTimeout !== null) {
+		if (this.canvasRefreshInProgress) {
+			this.canvasRefreshPending = true;
 			return;
 		}
+		if (this.canvasRefreshTimeout !== null) return;
 		this.canvasRefreshTimeout = window.setTimeout(() => {
 			this.canvasRefreshTimeout = null;
-			if (this.canvasRefreshInProgress) {
-				return;
-			}
 			this.canvasRefreshInProgress = true;
-			void this.processCanvasEmbeds().then(() => {
+			void this.processCanvasEmbeds().catch(error => {
+				console.error('VirtualContent: Failed to update canvas', error);
+			}).finally(() => {
 				this.canvasRefreshInProgress = false;
-			}, () => {
-				this.canvasRefreshInProgress = false;
+				if (this.canvasRefreshPending) {
+					this.canvasRefreshPending = false;
+					this.queueCanvasEmbedRefresh();
+				}
 			});
 		}, 250);
 	}
@@ -855,10 +729,18 @@ export default class VirtualFooterPlugin extends Plugin {
 		if (this.embedObservers.has(view)) {
 			return;
 		}
-		const observer = new MutationObserver((_mutations) => {
-			this.queueEmbedRefresh(view);
+		const observer = new MutationObserver(records => {
+			if (this.embedRenders.size && records.some(record => record.removedNodes.length)) this.pruneEmbeds();
+			const changed = records.some(({target, addedNodes, type}) => {
+				if (!target.instanceOf(HTMLElement) || target.closest('.' + CSS_DYNAMIC_CONTENT_ELEMENT)) return false;
+				if (type === 'attributes') return target.matches('.markdown-embed');
+				return Array.from(addedNodes).some(node => node.instanceOf(HTMLElement) &&
+					!node.classList.contains(CSS_DYNAMIC_CONTENT_ELEMENT) &&
+					(node.matches('.markdown-embed') || node.querySelector('.markdown-embed')));
+			});
+			if (changed) this.queueEmbedRefresh(view);
 		});
-		observer.observe(view.containerEl, { childList: true, subtree: true });
+		observer.observe(view.containerEl, { childList: true, subtree: true, attributeFilter: ['data-path', 'data-src', 'src', 'data-href'] });
 		this.embedObservers.set(view, observer);
 	}
 
@@ -976,78 +858,56 @@ export default class VirtualFooterPlugin extends Plugin {
 		return null;
 	}
 
-	private findMetadataContainer(container: HTMLElement): HTMLElement | null {
-		return container.querySelector<HTMLElement>(`${SELECTOR_METADATA_CONTAINER}, .cm-obsidian-frontmatter`);
+	private removeEmbed(container: HTMLElement): void {
+		const render = this.embedRenders.get(container);
+		this.embedRenders.delete(container);
+		render?.host.unload();
+	}
+
+	private pruneEmbeds(): void {
+		for (const [container, { context }] of this.embedRenders) {
+			if (!container.isConnected || (context === 'embed' && !this.settings.enableEmbedRendering) ||
+				(context === 'canvas' && !this.settings.enableCanvasRendering)) this.removeEmbed(container);
+		}
 	}
 
 	private async processEmbedContainer(
-		container: HTMLElement,
-		filePath: string,
-		allowRule: (rule: Rule) => boolean,
-		context: 'embed' | 'canvas'
+		container: HTMLElement, filePath: string, allowRule: (rule: Rule) => boolean, context: EmbedContext
 	): Promise<void> {
-		container.dataset.sourcePath = filePath;
-		const applicableRulesWithContent = await this._getApplicableRulesAndContent(filePath);
-		const filteredRules = applicableRulesWithContent.filter(({ rule }) => allowRule(rule));
-		await this.removeInjectedContentDOM(container);
-
-		if (filteredRules.length === 0) {
-			return;
+		if (this.disposed || !container.isConnected) return;
+		const editing = !!container.closest('.popover.hover-popover.is-editing') || !!this.findOwned(container, SELECTOR_EDITOR_SIZER);
+		const file = this.app.vault.getAbstractFileByPath(filePath);
+		const revision = file instanceof TFile ? this.revision(file) : undefined;
+		let render = this.embedRenders.get(container);
+		if (!render || render.host.path !== filePath || render.context !== context ||
+			render.editing !== editing || render.revision !== revision) {
+			this.removeEmbed(container);
+			const host: RenderHost = new RenderHost(this.app, container, filePath,
+				() => !this.disposed && container.isConnected && this.embedRenders.get(container)?.host === host,
+				this.attachInternalLinkHandlers.bind(this));
+			this.embedRenders.set(container, render = { host, context, editing, revision });
+			host.load();
 		}
-
-		const headerContentGroups: { normal: string[], aboveProperties: string[] } = { normal: [], aboveProperties: [] };
-		const footerContentGroups: { normal: string[] } = { normal: [] };
-		const sectionHeaderRules: Array<{ rule: Rule; contentText: string; index: number }> = [];
-		const contentSeparator = "\n\n";
-
-		for (const { rule, contentText, index } of filteredRules) {
-			if (!contentText || contentText.trim() === "") continue;
-
-			if (rule.renderLocation === RenderLocation.Header) {
-				if (rule.renderAboveProperties) {
-					headerContentGroups.aboveProperties.push(contentText);
-				} else {
-					headerContentGroups.normal.push(contentText);
-				}
-			} else if (rule.renderLocation === RenderLocation.Footer) {
-				footerContentGroups.normal.push(contentText);
-			} else if (rule.renderLocation === RenderLocation.SectionHeader) {
-				sectionHeaderRules.push({ rule, contentText, index });
-			}
-			// Skip sidebar rules for embeds
-		}
-
-		if (headerContentGroups.normal.length > 0) {
-			const combinedContent = headerContentGroups.normal.join(contentSeparator);
-			await this.injectContentIntoPopoverSection(container, combinedContent, 'header', false, filePath, context);
-		}
-
-		if (headerContentGroups.aboveProperties.length > 0) {
-			const combinedContent = headerContentGroups.aboveProperties.join(contentSeparator);
-			await this.injectContentIntoPopoverSection(container, combinedContent, 'header', true, filePath, context);
-		}
-
-		if (footerContentGroups.normal.length > 0) {
-			const combinedContent = footerContentGroups.normal.join(contentSeparator);
-			await this.injectContentIntoPopoverSection(container, combinedContent, 'footer', false, filePath, context);
-		}
-
-		for (const { rule, contentText, index } of sectionHeaderRules) {
-			await this.injectContentIntoPopoverSectionHeader(container, contentText, rule, index, filePath);
-		}
+		const { host } = render;
+		const request = ++host.request;
+		const matches = await this._getApplicableRulesAndContent(filePath);
+		if (this.disposed || request !== host.request || this.embedRenders.get(container) !== render || !container.isConnected) return;
+		await host.update(this.buildGroups(matches.filter(({ rule }) => allowRule(rule)), filePath,
+			() => container, editing, context));
 	}
 
 	private async processEmbedsInView(view: MarkdownView): Promise<void> {
-		if (!this.settings.enableEmbedRendering) {
-			return;
-		}
+		if (this.disposed || !this.settings.enableEmbedRendering) return;
+		const render = this.viewRenders.get(view);
 		const embeds = Array.from(view.containerEl.querySelectorAll<HTMLElement>('.markdown-embed'));
 		this.logEmbedCanvasDebug('Embed scan in view', {
 			viewPath: view.file?.path,
 			embedCount: embeds.length
 		});
 		for (const embed of embeds) {
-			if (embed.closest('.popover.hover-popover')) {
+			if (!this.settings.enableEmbedRendering || !render || !this.isCurrentRender(view, render)) return;
+			if (!view.containerEl.contains(embed)) continue;
+			if (embed.closest('.popover.hover-popover, .' + CSS_DYNAMIC_CONTENT_ELEMENT)) {
 				continue;
 			}
 			if (this.isEmbedInCanvas(embed)) {
@@ -1055,15 +915,13 @@ export default class VirtualFooterPlugin extends Plugin {
 			}
 			const filePath = this.extractEmbedFilePath(embed);
 			if (!filePath) {
+				this.removeEmbed(embed);
 				this.logEmbedCanvasDebug('Embed path not resolved', {
 					embedClass: embed.className
 				});
 				continue;
 			}
 			await this.processEmbedContainer(embed, filePath, (rule) => rule.showInEmbed !== false, 'embed');
-		}
-		if (view.file?.path) {
-			this.embedLastScanByView.set(view, { filePath: view.file.path, time: Date.now() });
 		}
 	}
 
@@ -1082,7 +940,7 @@ export default class VirtualFooterPlugin extends Plugin {
 	}
 
 	private async processCanvasEmbeds(): Promise<void> {
-		if (!this.settings.enableCanvasRendering) {
+		if (this.disposed || !this.settings.enableCanvasRendering) {
 			return;
 		}
 		if (!this.isCanvasActive()) {
@@ -1101,17 +959,18 @@ export default class VirtualFooterPlugin extends Plugin {
 			return;
 		}
 		for (const node of canvasNodes) {
+			if (this.disposed || !this.settings.enableCanvasRendering) return;
 			const embedContainer = node.querySelector<HTMLElement>('.canvas-node-content.markdown-embed, .canvas-node-content .markdown-embed');
 			if (!embedContainer) {
 				continue;
 			}
-			if (node.classList.contains('is-editing') || embedContainer.querySelector('.cm-editor')) {
-				await this.removeInjectedContentDOM(embedContainer);
+			if (node.classList.contains('is-editing') || this.findOwned(embedContainer, '.cm-editor')) {
+				this.removeEmbed(embedContainer);
 				continue;
 			}
 			const filePath = this.extractCanvasNodePath(node);
 			if (!filePath) {
-				await this.removeInjectedContentDOM(embedContainer);
+				this.removeEmbed(embedContainer);
 				this.logEmbedCanvasDebug('Canvas embed path not resolved', {
 					embedClass: embedContainer.className
 				});
@@ -1124,542 +983,173 @@ export default class VirtualFooterPlugin extends Plugin {
 		}
 	}
 
-	/**
-	 * Process popover content directly when we can't find the MarkdownView
-	 */
-	private processPopoverDirectly(popover: HTMLElement): void {
-		// console.log("VirtualContent: Processing popover directly");
-		
-		// Try to extract the file path from the popover
-		const markdownEmbed = popover.querySelector('.markdown-embed');
-		if (!markdownEmbed) {
-			//console.log("VirtualContent: No markdown-embed found in popover");
-			return;
-		}
-		
-		let filePath: string | null = null;
-		
-		// Method 1: Get the title from inline-title and resolve to file path
-		const inlineTitle = popover.querySelector('.inline-title');
-		if (inlineTitle) {
-			const title = inlineTitle.textContent?.trim();
-			//console.log("VirtualContent: Found inline-title:", title);
-			
-			if (title) {
-				// Try to resolve the title to a file path using Obsidian's API
-				const file = this.app.metadataCache.getFirstLinkpathDest(title, '');
-				if (file) {
-					filePath = file.path;
-					//console.log("VirtualContent: Resolved title to file path:", filePath);
-				} else {
-					// If direct resolution fails, try with .md extension
-					const fileWithExt = this.app.metadataCache.getFirstLinkpathDest(title + '.md', '');
-					if (fileWithExt) {
-						filePath = fileWithExt.path;
-						//console.log("VirtualContent: Resolved title with .md extension to file path:", filePath);
-					} else {
-						//console.log("VirtualContent: Could not resolve title to file path");
-					}
-				}
-			}
-		}
-			
-		//console.log("VirtualContent: Final extracted file path for direct processing:", filePath);
-		
-		if (filePath) {
-			// Remove any hash fragments or block references
-			const cleanPath = filePath.split('#')[0].split('^')[0];
-			//console.log("VirtualContent: Cleaned file path:", cleanPath);
-			// Process the popover content directly
-			void this.injectContentIntoPopover(popover, cleanPath);
-		} else {
-			// console.log("VirtualContent: Could not determine file path for popover");
-			// // Log the DOM structure for debugging
-			// console.log("VirtualContent: Popover DOM structure:", popover.innerHTML.substring(0, 1000));
-		}
-	}
-
-	/**
-	 * Directly inject virtual content into a popover
-	 */
-	private async injectContentIntoPopover(popover: HTMLElement, filePath: string): Promise<void> {
-		//console.log("VirtualContent: Directly injecting content into popover for:", filePath);
-		
-		try {
-			const applicableRulesWithContent = await this._getApplicableRulesAndContent(filePath);
-			
-			// Filter rules based on popover visibility setting
-			const filteredRules = applicableRulesWithContent.filter(({ rule }) => {
-				return rule.showInPopover !== false; // Show by default unless explicitly disabled
-			});
-			
-			if (filteredRules.length === 0) {
-				//console.log("VirtualContent: No applicable rules for popover");
-				return;
-			}
-			
-			// Find the markdown embed container
-			const markdownEmbed = popover.querySelector('.markdown-embed');
-			if (!markdownEmbed) return;
-			
-			// Group content by render location
-			const headerContentGroups: { normal: string[], aboveProperties: string[] } = { normal: [], aboveProperties: [] };
-			const footerContentGroups: { normal: string[], aboveBacklinks: string[] } = { normal: [], aboveBacklinks: [] };
-			const sectionHeaderRules: Array<{ rule: Rule; contentText: string; index: number }> = [];
-			const contentSeparator = "\n\n";
-			
-			for (const { rule, contentText, index } of filteredRules) {
-				if (!contentText || contentText.trim() === "") continue;
-				
-				if (rule.renderLocation === RenderLocation.Header) {
-					if (rule.renderAboveProperties) {
-						headerContentGroups.aboveProperties.push(contentText);
-					} else {
-						headerContentGroups.normal.push(contentText);
-					}
-				} else if (rule.renderLocation === RenderLocation.Footer) {
-					// For popovers, treat all footer content the same regardless of renderAboveBacklinks setting
-					// since backlinks don't exist in popovers
-					footerContentGroups.normal.push(contentText);
-				} else if (rule.renderLocation === RenderLocation.SectionHeader) {
-					sectionHeaderRules.push({ rule, contentText, index });
-				}
-				// Skip sidebar rules for popovers
-			}
-			
-			// Inject header content
-			if (headerContentGroups.normal.length > 0) {
-				const combinedContent = headerContentGroups.normal.join(contentSeparator);
-				await this.injectContentIntoPopoverSection(markdownEmbed as HTMLElement, combinedContent, 'header', false, filePath);
-			}
-			
-			if (headerContentGroups.aboveProperties.length > 0) {
-				const combinedContent = headerContentGroups.aboveProperties.join(contentSeparator);
-				await this.injectContentIntoPopoverSection(markdownEmbed as HTMLElement, combinedContent, 'header', true, filePath);
-			}
-			
-			// Inject footer content
-			if (footerContentGroups.normal.length > 0) {
-				const combinedContent = footerContentGroups.normal.join(contentSeparator);
-				await this.injectContentIntoPopoverSection(markdownEmbed as HTMLElement, combinedContent, 'footer', false, filePath);
-			}
-
-			for (const { rule, contentText, index } of sectionHeaderRules) {
-				await this.injectContentIntoPopoverSectionHeader(markdownEmbed as HTMLElement, contentText, rule, index, filePath);
-			}
-			
-		} catch (error) {
-			console.error("VirtualContent: Error processing popover directly:", error);
-		}
-	}
-
-	/**
-	 * Inject content into a specific section of a popover
-	 */
-	private async injectContentIntoPopoverSection(
-		container: HTMLElement, 
-		content: string, 
-		location: 'header' | 'footer', 
-		special: boolean, 
-		filePath: string,
-		context?: 'embed' | 'canvas'
-	): Promise<void> {
-		const isHeader = location === 'header';
-		const cssClass = isHeader ? CSS_HEADER_GROUP_ELEMENT : CSS_FOOTER_GROUP_ELEMENT;
-		const specialClass = isHeader ? 'virtual-footer-above-properties' : 'virtual-footer-above-backlinks';
-		
-		// Create new content container
-		const groupDiv = container.createDiv() as HTMLElementWithComponent;
-		groupDiv.className = `${CSS_DYNAMIC_CONTENT_ELEMENT} ${cssClass}`;
-		groupDiv.dataset.sourcePath = filePath;
-		if (special) {
-			groupDiv.classList.add(specialClass);
-		}
-		if (context === 'embed') {
-			groupDiv.classList.add('virtual-footer-embedded-content');
-		}
-		if (context === 'canvas') {
-			groupDiv.classList.add('virtual-footer-canvas-content');
-		}
-		
-		// Add additional CSS classes for consistency with main view injection
-		if (isHeader) {
-			groupDiv.classList.add(CSS_HEADER_RENDERED_CONTENT);
-		} else {
-			groupDiv.classList.add(CSS_FOOTER_RENDERED_CONTENT);
-			if (special) {
-				groupDiv.classList.add(CSS_ABOVE_BACKLINKS);
-			}
-		}
-		
-		// Create component for lifecycle management
-		const component = new Component();
-		component.load();
-		groupDiv.component = component;
-		
-		try {
-			// Render the content
-			await MarkdownRenderer.render(this.app, content, groupDiv, filePath, component);
-			this.attachInternalLinkHandlers(groupDiv, filePath, component);
-			
-			// Use the same logic as main view injection - find target parent using standard selectors
-			let targetParent: HTMLElement | null = null;
-			
-			// First, detect if we're in editing mode or preview mode
-			// Check if the popover container has the is-editing class
-			const popoverContainer = container.closest('.popover.hover-popover');
-			const isEditingMode = popoverContainer?.classList.contains('is-editing') || 
-								  container.querySelector(SELECTOR_EDITOR_SIZER) !== null;
-			//console.log(`VirtualContent: Popover is in ${isEditingMode ? 'editing' : 'preview'} mode`);
-			
-			if (isHeader) {
-				if (special) {
-					// Try to find metadata container first (same as main view logic)
-					targetParent = this.findMetadataContainer(container);
-				}
-				// If no metadata container or special is false, use appropriate header area
-				if (!targetParent) {
-					if (isEditingMode) {
-						// In editing mode, we need to find the content container and insert before it
-						const cmContentContainer = container.querySelector<HTMLElement>(SELECTOR_LIVE_PREVIEW_CONTENT_CONTAINER);
-						if (cmContentContainer?.parentElement) {
-							// We'll handle the insertion differently for editing mode headers
-							targetParent = cmContentContainer.parentElement;
-						}
-					} else {
-						// In preview mode, use regular header area
-						targetParent = container.querySelector<HTMLElement>(SELECTOR_PREVIEW_HEADER_AREA);
-						if (!targetParent) {
-							targetParent = container.querySelector<HTMLElement>('.markdown-preview-view, .markdown-embed-content');
-						}
-					}
-				}
-			} else { // Footer
-				if (special) {
-					// Try to find embedded backlinks first (same as main view logic)
-					targetParent = container.querySelector<HTMLElement>(SELECTOR_EMBEDDED_BACKLINKS);
-				}
-				// If no backlinks or special is false, use appropriate footer area
-				if (!targetParent) {
-					if (isEditingMode) {
-						// In editing mode, use editor sizer
-						targetParent = container.querySelector<HTMLElement>(SELECTOR_EDITOR_SIZER);
-					} else {
-						// In preview mode, try standard footer area first
-						targetParent = container.querySelector<HTMLElement>(SELECTOR_PREVIEW_FOOTER_AREA);
-						// Fallback for popovers: use markdown-preview-sizer if standard footer selectors don't exist
-						if (!targetParent) {
-							targetParent = container.querySelector<HTMLElement>('.markdown-preview-sizer.markdown-preview-section');
-						}
-					}
-				}
-			}
-			
-			if (targetParent) {
-				// Remove existing content of this type (same cleanup logic as main view)
-				if (isHeader && special) {
-					// Remove existing header content above properties
-					container.querySelectorAll(`.${CSS_HEADER_GROUP_ELEMENT}.virtual-footer-above-properties`).forEach(el => {
-						const holder = el as HTMLElementWithComponent;
-						holder.component?.unload();
-						el.remove();
-					});
-				} else if (isHeader && !special) {
-					// Remove existing normal header content
-					targetParent.querySelectorAll(`.${CSS_HEADER_GROUP_ELEMENT}:not(.virtual-footer-above-properties)`).forEach(el => {
-						const holder = el as HTMLElementWithComponent;
-						holder.component?.unload();
-						el.remove();
-					});
-				} else if (!isHeader && special) {
-					// Remove existing footer content above backlinks
-					container.querySelectorAll(`.${CSS_FOOTER_GROUP_ELEMENT}.virtual-footer-above-backlinks`).forEach(el => {
-						const holder = el as HTMLElementWithComponent;
-						holder.component?.unload();
-						el.remove();
-					});
-				} else if (!isHeader && !special) {
-					// Remove existing normal footer content
-					targetParent.querySelectorAll(`.${CSS_FOOTER_GROUP_ELEMENT}:not(.virtual-footer-above-backlinks)`).forEach(el => {
-						const holder = el as HTMLElementWithComponent;
-						holder.component?.unload();
-						el.remove();
-					});
-				}
-				
-				// Insert using mode-specific logic
-				if (isHeader && !special) {
-					if (isEditingMode && targetParent.querySelector(SELECTOR_LIVE_PREVIEW_CONTENT_CONTAINER)) {
-						// For editing mode headers, insert before the content container
-						const cmContentContainer = targetParent.querySelector<HTMLElement>(SELECTOR_LIVE_PREVIEW_CONTENT_CONTAINER);
-						if (cmContentContainer) {
-							targetParent.insertBefore(groupDiv, cmContentContainer);
-						} else {
-							targetParent.appendChild(groupDiv);
-						}
-					} else {
-						// For preview mode headers, append to header area
-						targetParent.appendChild(groupDiv);
-					}
-				} else if (!isHeader && !special) {
-					// For footer content
-					if (isEditingMode) {
-						// In editing mode, append to editor sizer
-						targetParent.appendChild(groupDiv);
-					} else {
-						// In preview mode, check if we're using the popover fallback selector
-						if (targetParent.matches('.markdown-preview-sizer.markdown-preview-section')) {
-							// Insert after the markdown-preview-sizer, not inside it
-							targetParent.parentElement?.insertBefore(groupDiv, targetParent.nextSibling);
-						} else {
-							// For regular footer areas, append inside
-							targetParent.appendChild(groupDiv);
-						}
-					}
-				} else {
-					// Insert before properties or backlinks (same as main view)
-					targetParent.parentElement?.insertBefore(groupDiv, targetParent);
-				}
-				
-				//console.log(`VirtualContent: Successfully injected ${location} content into popover using standard selectors`);
-			} else {
-				//console.log(`VirtualContent: Target parent not found for ${location} injection in popover, falling back to container`);
-				// Fallback to simple container injection if selectors don't match
-				if (isHeader) {
-					container.insertBefore(groupDiv, container.firstChild);
-				} else {
-					container.appendChild(groupDiv);
-				}
-			}
-			
-		} catch (error) {
-			console.error("VirtualContent: Error rendering content for popover:", error);
-			component.unload();
-		}
-	}
-
-	private async injectContentIntoPopoverSectionHeader(
-		container: HTMLElement,
-		content: string,
-		rule: Rule,
-		ruleIndex: number,
-		filePath: string
-	): Promise<void> {
-		if (!content || content.trim() === "" || !rule.sectionHeaderText?.trim()) {
-			return;
-		}
-
-		const component = new Component();
-		component.load();
-
-		const groupDiv = container.createDiv() as HTMLElementWithComponent;
-		groupDiv.className = `${CSS_DYNAMIC_CONTENT_ELEMENT} ${CSS_SECTION_HEADER_GROUP_ELEMENT}`;
-		this.setSectionHeaderDataset(groupDiv, rule, ruleIndex);
-		groupDiv.dataset.sourcePath = filePath;
-		groupDiv.component = component;
-
-		try {
-			await MarkdownRenderer.render(this.app, content, groupDiv, filePath, component);
-			this.attachInternalLinkHandlers(groupDiv, filePath, component);
-
-			const popoverContainer = container.closest('.popover.hover-popover');
-			const isEditingMode = popoverContainer?.classList.contains('is-editing') ||
-				container.querySelector(SELECTOR_EDITOR_SIZER) !== null;
-			const level = this.getSectionHeaderLevelNumber(rule);
-			const placement = rule.sectionHeaderPlacement || 'top';
-			const target = isEditingMode
-				? this.findEditorSectionTarget(container, rule)
-				: this.findPreviewSectionTarget(container, rule);
-
-			if (!target) {
-				component.unload();
-				return;
-			}
-
-			this.removeSectionHeaderContent(container, ruleIndex);
-			if (this.isHeadingCollapsed(target)) {
-				component.unload();
-				return;
-			}
-
-			if (isEditingMode) {
-				if (placement === 'top') {
-					target.parentElement?.insertBefore(groupDiv, target.nextSibling);
-				} else {
-					const endNode = this.getEditorSectionEnd(target, level);
-					if (endNode) {
-						endNode.parentElement?.insertBefore(groupDiv, endNode);
-					} else {
-						target.parentElement?.appendChild(groupDiv);
-					}
-				}
-			} else {
-				const anchor = target.parentElement || target;
-				if (placement === 'top') {
-					anchor.parentElement?.insertBefore(groupDiv, anchor.nextSibling);
-				} else {
-					const endNode = this.getPreviewSectionEnd(target, level);
-					if (endNode) {
-						endNode.parentElement?.insertBefore(groupDiv, endNode);
-					} else {
-						anchor.parentElement?.appendChild(groupDiv);
-					}
-				}
-			}
-			this.updateSectionHeaderVisibility(container, isEditingMode);
-		} catch (error) {
-			console.error("VirtualContent: Error rendering section header content for popover:", error);
-			component.unload();
-		}
-	}
-
-	/**
-	 * Processes a given Markdown view to inject or update dynamic content.
-	 * @param view The MarkdownView to process.
-	 */
-	private async _processView(view: MarkdownView | null): Promise<void> {
-		if (!view || !view.file) {
-			// If 'refresh on focus' is off, we clear the sidebar when focus is lost from a markdown file.
-			// If it's on, we only clear the sidebar if the last markdown file has been closed,
-			// preserving the content when switching to non-markdown views.
-			if (!this.settings.refreshOnFileOpen || this.app.workspace.getLeavesOfType('markdown').length === 0) {
-				this.lastSidebarContent = null;
-				this.lastSeparateTabContents.clear();
-				this.updateAllSidebarViews();
-			}
-			return; // No view or file to process
-		}
-
-		// Check if this is a popover view
-		const isPopoverView = this.isInPopover(view);
-
-		const cleanup = this.removeDynamicContentFromView(view, true);
-		const initialState = view.getState();
-		const render = { path: view.file.path, mode: initialState.mode, source: initialState.source, component: new Component() };
-		render.component.load();
+	private createViewRender(view: MarkdownView, file: TFile): ViewRender {
+		const { mode, source } = view.getState();
+		const host = new RenderHost(this.app, view.containerEl, file.path,
+			() => this.isCurrentRender(view, render), this.attachInternalLinkHandlers.bind(this));
+		const render: ViewRender = { host, file, mode, source, popover: this.isInPopover(view), revision: this.revision(file) };
 		this.viewRenders.set(view, render);
-		await cleanup;
-		if (!this.isCurrentRender(view, render)) return; // Clear existing content first, preserving section content until its target is found
-		this.removeStaleSectionHeaderContent(view);
-		const applicableRulesWithContent = await this._getApplicableRulesAndContent(render.path);
-		if (!this.isCurrentRender(view, render)) return;
-
-		// Filter rules based on popover visibility setting
-		const filteredRules = applicableRulesWithContent.filter(({ rule }) => {
-			if (isPopoverView && rule.showInPopover === false) {
-				return false; // Skip this rule in popover views
-			}
-			return true;
-		});
-
-		const viewState = view.getState();
-		let combinedSidebarText = "";
-		let hasFooterRule = false;
-		const contentSeparator = "\n\n"; // Separator between content from multiple rules
-		this.lastSeparateTabContents.clear();
-
-		// Combine content from all applicable rules, grouping by render location and positioning
-		const headerContentGroups: { normal: string[], aboveProperties: string[] } = { normal: [], aboveProperties: [] };
-		const footerContentGroups: { normal: string[], aboveBacklinks: string[] } = { normal: [], aboveBacklinks: [] };
-		const sectionHeaderRules: Array<{ rule: Rule; contentText: string; index: number }> = [];
-		
-		for (const { rule, contentText, index } of filteredRules) {
-			if (!contentText || contentText.trim() === "") continue; // Skip empty content
-
-			if (rule.renderLocation === RenderLocation.Header) {
-				if (rule.renderAboveProperties) {
-					headerContentGroups.aboveProperties.push(contentText);
-				} else {
-					headerContentGroups.normal.push(contentText);
-				}
-			} else if (rule.renderLocation === RenderLocation.Footer) {
-				if (rule.renderAboveBacklinks) {
-					footerContentGroups.aboveBacklinks.push(contentText);
-				} else {
-					footerContentGroups.normal.push(contentText);
-				}
-				hasFooterRule = true;
-			} else if (rule.renderLocation === RenderLocation.Sidebar) {
-				if (rule.showInSeparateTab) {
-					const viewId = this.getSeparateViewId(index);
-					const existingContent = this.lastSeparateTabContents.get(viewId)?.content || "";
-					this.lastSeparateTabContents.set(viewId, {
-						content: (existingContent ? existingContent + contentSeparator : "") + contentText,
-						sourcePath: view.file.path
-					});
-				} else {
-					combinedSidebarText += (combinedSidebarText ? contentSeparator : "") + contentText;
-				}
-			} else if (rule.renderLocation === RenderLocation.SectionHeader) {
-				sectionHeaderRules.push({ rule, contentText, index });
-			}
-		}
-
-		// Store sidebar content and update the view
-		this.lastSidebarContent = { content: combinedSidebarText, sourcePath: view.file.path };
-		this.updateAllSidebarViews();
-
-		// Determine if we should render based on view mode and settings
-		const isLivePreview = viewState.mode === 'source' && !viewState.source;
-		const isSourceMode = viewState.mode === 'source' && viewState.source;
-		const isReadingMode = viewState.mode === 'preview';
-
-		const shouldRenderInSource = isSourceMode && this.settings.renderInSourceMode;
-		const shouldRenderInLivePreview = isLivePreview;
-		const shouldRenderInReading = isReadingMode;
-
-		// Apply specific styles for Live Preview footers if needed
-		if ((shouldRenderInLivePreview || shouldRenderInSource) && hasFooterRule) {
-			this.applyLivePreviewFooterStyles(view);
-		}
-
-		if (hasFooterRule && (shouldRenderInReading || shouldRenderInLivePreview || shouldRenderInSource)) {
-			this.applyFooterBottomPadding(view);
-		} else {
+		host.register(() => {
+			if (this.viewRenders.get(view) !== render) return;
+			this.viewRenders.delete(view);
+			this.removeLivePreviewFooterStyles(view);
 			this.removeFooterBottomPadding(view);
+			this.stopEmbedObserver(view);
+			for (const container of this.embedRenders.keys()) {
+				if (view.containerEl.contains(container)) this.removeEmbed(container);
+			}
+		});
+		view.addChild(host);
+		return render;
+	}
+
+	private async _processView(view: MarkdownView, refreshAll = false): Promise<void> {
+		if (this.disposed || !view.file) return;
+		let render = this.viewRenders.get(view);
+		if (!render || !this.isCurrentRender(view, render) || render.revision !== this.revision(view.file)) {
+			this.cancelViewRender(view);
+			render = this.createViewRender(view, view.file);
 		}
+		const { host, popover, revision } = render;
+		const { mode, source } = view.getState();
+		render.mode = mode;
+		render.source = source;
+		const request = ++host.request;
+		const active = () => this.app.workspace.getActiveViewOfType(MarkdownView) === view;
+		const sidebarRequest = active() ? ++this.sidebarRequest : undefined;
+		// Layout events must not starve a slow lookup. Explicit invalidations
+		// (settings, metadata or template events) always start a new one.
+		if (refreshAll || !render.pending) render.pending = this._getApplicableRulesAndContent(host.path);
+		const pending = render.pending;
+		const matches = await pending.finally(() => {
+			if (render.pending === pending) render.pending = undefined;
+		});
+		if (request !== host.request || !this.isCurrentRender(view, render)) return;
+		const state = view.getState();
+		if (state.mode !== mode || state.source !== source) return;
+		const visible = popover ? matches.filter(({ rule }) => rule.showInPopover !== false) : matches;
+		if (sidebarRequest === this.sidebarRequest && active()) this.updateSidebar(host.path, visible, revision);
 
-		// Render and inject content based on view mode, handling each positioning group separately
-		if (shouldRenderInReading || shouldRenderInLivePreview || shouldRenderInSource) {
-			// Handle normal header content
-			if (headerContentGroups.normal.length > 0) {
-				const combinedContent = headerContentGroups.normal.join(contentSeparator);
-				await this.renderAndInjectGroupedContent(view, combinedContent, RenderLocation.Header, false);
-				if (!this.isCurrentRender(view, render)) return;
+		const editing = mode === 'source';
+		const enabled = mode === 'preview' || (editing && (!source || this.settings.renderInSourceMode));
+		const root = () => editing
+			? this.findOwned(view.containerEl, '.markdown-source-view.mod-cm6')
+			: view.previewMode?.containerEl;
+		const groups = enabled ? this.buildGroups(visible, host.path, () => {
+			const container = root();
+			return container && view.containerEl.contains(container) ? container : null;
+		}, editing) : [];
+		const hasFooter = groups.some(group => group.key.startsWith('footer'));
+		if (hasFooter) this.applyFooterBottomPadding(view);
+		else this.removeFooterBottomPadding(view);
+		if (editing && hasFooter) {
+			this.applyLivePreviewFooterStyles(view);
+			for (const group of groups) {
+				if (group.key.startsWith('footer')) group.onMove = () => this.applyLivePreviewFooterStyles(view);
 			}
-			
-			// Handle header content above properties
-			if (headerContentGroups.aboveProperties.length > 0) {
-				const combinedContent = headerContentGroups.aboveProperties.join(contentSeparator);
-				await this.renderAndInjectGroupedContent(view, combinedContent, RenderLocation.Header, true);
-				if (!this.isCurrentRender(view, render)) return;
-			}
-			
-			// Handle normal footer content
-			if (footerContentGroups.normal.length > 0) {
-				const combinedContent = footerContentGroups.normal.join(contentSeparator);
-				await this.renderAndInjectGroupedContent(view, combinedContent, RenderLocation.Footer, false, false);
-				if (!this.isCurrentRender(view, render)) return;
-			}
-			
-			// Handle footer content above backlinks
-			if (footerContentGroups.aboveBacklinks.length > 0) {
-				const combinedContent = footerContentGroups.aboveBacklinks.join(contentSeparator);
-				await this.renderAndInjectGroupedContent(view, combinedContent, RenderLocation.Footer, false, true);
-				if (!this.isCurrentRender(view, render)) return;
-			}
+		} else this.removeLivePreviewFooterStyles(view);
 
-			for (const { rule, contentText, index } of sectionHeaderRules) {
-				await this.renderAndInjectSectionHeaderContent(view, contentText, rule, index, true);
-				if (!this.isCurrentRender(view, render)) return;
-			}
+		if (this.settings.enableEmbedRendering) this.ensureEmbedObserver(view);
+		else this.stopEmbedObserver(view);
+		await Promise.all([host.update(groups), this.processEmbedsInView(view)]);
+	}
 
+	// A nested note or a widget can contain a complete second set of Obsidian targets.
+	private findOwned(root: HTMLElement, selector: string): HTMLElement | null {
+		for (const element of root.querySelectorAll<HTMLElement>(selector)) {
+			const owner = element.closest('.markdown-embed, .internal-embed, .' + CSS_DYNAMIC_CONTENT_ELEMENT);
+			if (!owner || owner === root || !root.contains(owner)) return element;
 		}
+		return null;
+	}
 
-		if (!this.isCurrentRender(view, render)) return;
-		this.ensureEmbedObserver(view);
-		await this.processEmbedsInView(view);
-		this.queueCanvasEmbedRefresh();
+	private buildGroups(
+		matches: Match[], path: string, root: () => HTMLElement | null, editing: boolean, context?: EmbedContext
+	): Group[] {
+		const groups: Group[] = [];
+		for (const location of [RenderLocation.Header, RenderLocation.Footer]) {
+			const header = location === RenderLocation.Header;
+			for (const special of [false, true]) {
+				const text = matches.filter(({rule, contentText}) => rule.renderLocation === location &&
+					!!contentText.trim() && (header ? !!rule.renderAboveProperties : !context && !!rule.renderAboveBacklinks) === special)
+					.map(match => match.contentText).join('\n\n');
+				if (!text) continue;
+				groups.push({
+					key: location + (special ? '-above' : ''), text, watchAnchor: special || !!context,
+					create: doc => {
+						const el = doc.createElement('div');
+						el.classList.add(CSS_DYNAMIC_CONTENT_ELEMENT, header ? CSS_HEADER_GROUP_ELEMENT : CSS_FOOTER_GROUP_ELEMENT,
+							header ? CSS_HEADER_RENDERED_CONTENT : CSS_FOOTER_RENDERED_CONTENT);
+						if (special) el.classList.add(header ? 'virtual-footer-above-properties' : CSS_ABOVE_BACKLINKS);
+						if (context) el.dataset.sourcePath = path;
+						if (context === 'embed') el.classList.add('virtual-footer-embedded-content');
+						if (context === 'canvas') el.classList.add('virtual-footer-canvas-content');
+						return el;
+					},
+					destination: () => this.groupDestination(root(), editing, header, special, context),
+				});
+			}
+		}
+		if (editing && !context) return groups; // Main editor sections are not supported by Obsidian.
+		for (const { rule, contentText, index } of matches) {
+			if (rule.renderLocation !== RenderLocation.SectionHeader || !contentText.trim() || !rule.sectionHeaderText?.trim()) continue;
+			const section = { ...rule };
+			groups.push({
+				key: JSON.stringify(['section', index, section.sectionHeaderText, section.sectionHeaderLevel, section.sectionHeaderPlacement]),
+				text: contentText, section: true,
+				create: doc => {
+					const el = doc.createElement('div');
+					el.classList.add(CSS_DYNAMIC_CONTENT_ELEMENT, CSS_SECTION_HEADER_GROUP_ELEMENT);
+					this.setSectionHeaderDataset(el, section, index);
+					el.dataset.sourcePath = path;
+					return el;
+				},
+				destination: () => this.sectionDestination(root(), editing, section, context),
+			});
+		}
+		return groups;
+	}
+
+	private groupDestination(
+		root: HTMLElement | null, editing: boolean, header: boolean, special: boolean, context?: EmbedContext
+	): Destination | null {
+		if (!root) return null;
+		if (special) {
+			const anchor = this.findOwned(root, header ? SELECTOR_METADATA_CONTAINER : SELECTOR_EMBEDDED_BACKLINKS);
+			if (anchor?.parentElement && !anchor.closest('.cm-content')) return { parent: anchor.parentElement, before: anchor };
+		}
+		const target = this.findOwned(root, editing
+			? (header ? SELECTOR_LIVE_PREVIEW_CONTENT_CONTAINER : SELECTOR_EDITOR_SIZER)
+			: (header ? SELECTOR_PREVIEW_HEADER_AREA : SELECTOR_PREVIEW_FOOTER_AREA));
+		if (target) {
+			if (editing && header && target.parentElement) return { parent: target.parentElement, before: target };
+			return { parent: target };
+		}
+		if (!context) return null;
+		const fallback = this.findOwned(root, header ? '.markdown-preview-view, .markdown-embed-content' : '.markdown-preview-sizer.markdown-preview-section');
+		if (!header && fallback?.parentElement) return { parent: fallback.parentElement, before: fallback.nextSibling };
+		return { parent: fallback ?? root, before: !fallback && header ? root.firstChild : null };
+	}
+
+	private sectionDestination(
+		root: HTMLElement | null, editing: boolean, rule: Rule, context?: EmbedContext
+	): Destination | null {
+		if (!root) return null;
+		const heading = editing ? this.findEditorSectionTarget(root, rule) : this.findPreviewSectionTarget(root, rule);
+		if (!heading || this.isHeadingCollapsed(heading)) return null;
+		const anchor = editing ? heading : heading.parentElement || heading;
+		if (rule.sectionHeaderPlacement === 'bottom') {
+			const level = this.getSectionHeaderLevelNumber(rule);
+			const end = editing ? this.getEditorSectionEnd(heading, level) : this.getPreviewSectionEnd(heading, level);
+			const previous = end?.previousSibling;
+			if (!context && previous?.instanceOf(HTMLElement) && previous !== anchor &&
+				!previous.classList.contains(CSS_DYNAMIC_CONTENT_ELEMENT)) return { parent: previous };
+			const parent = end?.parentElement ?? anchor.parentElement;
+			return parent && root.contains(parent) ? { parent, before: end } : null;
+		}
+		if (!context && anchor !== heading) return { parent: anchor };
+		const parent = anchor.parentElement;
+		return parent && root.contains(parent) ? { parent, before: anchor.nextSibling } : null;
 	}
 
 	private normalizeSectionHeaderText(text: string): string {
@@ -1700,10 +1190,10 @@ export default class VirtualFooterPlugin extends Plugin {
 	private getPreviewSectionEnd(heading: HTMLElement, level: number): Node | null {
 		let node: Node | null = heading.parentElement?.nextSibling || heading.nextSibling;
 		while (node) {
-			if (node.instanceOf(HTMLElement)) {
+			if (node.instanceOf(HTMLElement) && !node.classList.contains(CSS_DYNAMIC_CONTENT_ELEMENT)) {
 				const nextHeading = node.matches('h1,h2,h3,h4,h5,h6')
 					? node
-					: node.querySelector<HTMLElement>('h1,h2,h3,h4,h5,h6');
+					: this.findOwned(node, 'h1,h2,h3,h4,h5,h6');
 				if (nextHeading) {
 					const nextLevel = Number(nextHeading.tagName.substring(1));
 					if (nextLevel <= level) {
@@ -1729,14 +1219,6 @@ export default class VirtualFooterPlugin extends Plugin {
 			node = node.nextSibling;
 		}
 		return null;
-	}
-
-	private removeSectionHeaderContent(container: HTMLElement, ruleIndex: number): void {
-		container.querySelectorAll(`.${CSS_SECTION_HEADER_GROUP_ELEMENT}[data-rule-index="${ruleIndex}"]`).forEach(el => {
-			const holder = el as HTMLElementWithComponent;
-			holder.component?.unload();
-			el.remove();
-		});
 	}
 
 	private isHeadingCollapsed(heading: HTMLElement): boolean {
@@ -1765,298 +1247,13 @@ export default class VirtualFooterPlugin extends Plugin {
 		groupDiv.dataset.sectionHeaderPlacement = rule.sectionHeaderPlacement || 'top';
 	}
 
-	private removeStaleSectionHeaderContent(view: MarkdownView): void {
-		const sourcePath = view.file?.path || '';
-		view.containerEl.querySelectorAll<HTMLElement>(`.${CSS_SECTION_HEADER_GROUP_ELEMENT}`).forEach(el => {
-			if (el.dataset.sourcePath !== sourcePath) {
-				const holder = el as HTMLElementWithComponent;
-				holder.component?.unload();
-				el.remove();
-			}
-		});
-	}
-
-	private updateSectionHeaderVisibility(container: HTMLElement, isEditingMode: boolean): void {
-		container.querySelectorAll<HTMLElement>(`.${CSS_SECTION_HEADER_GROUP_ELEMENT}`).forEach(groupDiv => {
-			const rule: Rule = {
-				type: RuleType.Folder,
-				contentSource: ContentSource.Text,
-				footerText: '',
-				renderLocation: RenderLocation.SectionHeader,
-				sectionHeaderText: groupDiv.dataset.sectionHeaderText || '',
-				sectionHeaderLevel: groupDiv.dataset.sectionHeaderLevel || 'h2',
-				sectionHeaderPlacement: groupDiv.dataset.sectionHeaderPlacement === 'bottom' ? 'bottom' : 'top',
-			};
-			const heading = isEditingMode
-				? this.findEditorSectionTarget(container, rule)
-				: this.findPreviewSectionTarget(container, rule);
-			groupDiv.toggleAttribute('hidden', heading ? this.isHeadingCollapsed(heading) : false);
-		});
-	}
-
-	private isConfiguredSectionHeaderElement(heading: HTMLElement): boolean {
-		const headingText = this.normalizeSectionHeaderText(heading.textContent || '');
-		if (!headingText) {
-			return false;
-		}
-
-		const headingLevel = heading.tagName.match(/^H([1-6])$/)
-			? heading.tagName.toLowerCase()
-			: Array.from(heading.classList)
-				.map(className => className.match(/^HyperMD-header-([1-6])$/)?.[1])
-				.find(Boolean);
-		const normalizedHeadingLevel = headingLevel && headingLevel.length === 1 ? `h${headingLevel}` : headingLevel;
-
-		return this.settings.rules.some(rule =>
-			rule.enabled &&
-			rule.renderLocation === RenderLocation.SectionHeader &&
-			this.normalizeSectionHeaderText(rule.sectionHeaderText || '') === headingText &&
-			(rule.sectionHeaderLevel || 'h2') === normalizedHeadingLevel
-		);
-	}
-
-	private getConfiguredSectionHeaderCollapseTarget(collapseIndicator: Element): { text: string; level: string } | null {
-		const previewHeading = collapseIndicator.closest('[class^="el-h"], [class*=" el-h"]')?.querySelector<HTMLElement>('h1,h2,h3,h4,h5,h6');
-		if (previewHeading && this.isConfiguredSectionHeaderElement(previewHeading)) {
-			return {
-				text: this.normalizeSectionHeaderText(previewHeading.textContent || ''),
-				level: previewHeading.tagName.toLowerCase(),
-			};
-		}
-
-		const editorHeading = collapseIndicator.closest<HTMLElement>('.cm-line[class*="HyperMD-header-"]');
-		if (!editorHeading || !this.isConfiguredSectionHeaderElement(editorHeading)) {
-			return null;
-		}
-
-		const level = Array.from(editorHeading.classList)
-			.map(className => className.match(/^HyperMD-header-([1-6])$/)?.[1])
-			.find(Boolean);
-		return level ? {
-			text: this.normalizeSectionHeaderText(editorHeading.textContent || ''),
-			level: `h${level}`,
-		} : null;
-	}
-
-	private async refreshSectionHeaderContent(
-		view: MarkdownView,
-		forceReplace: boolean,
-		target?: { text: string; level: string }
-	): Promise<void> {
-		const render = this.viewRenders.get(view);
-		if (!render || !this.isCurrentRender(view, render)) return;
-		const refresh = {};
-		this.sectionRefreshes.set(view, refresh);
-		this.removeStaleSectionHeaderContent(view);
-		const applicableRulesWithContent = await this._getApplicableRulesAndContent(render.path);
-		if (!this.isCurrentRender(view, render) || this.sectionRefreshes.get(view) !== refresh) return;
-		for (const { rule, contentText, index } of applicableRulesWithContent) {
-			if (rule.renderLocation !== RenderLocation.SectionHeader) {
-				continue;
-			}
-			if (
-				target &&
-				(
-					this.normalizeSectionHeaderText(rule.sectionHeaderText || '') !== target.text ||
-					(rule.sectionHeaderLevel || 'h2') !== target.level
-				)
-			) {
-				continue;
-			}
-			await this.renderAndInjectSectionHeaderContent(view, contentText, rule, index, forceReplace);
-			if (!this.isCurrentRender(view, render) || this.sectionRefreshes.get(view) !== refresh) return;
-		}
-	}
-
-	private async renderAndInjectSectionHeaderContent(
-		view: MarkdownView,
-		contentText: string,
-		rule: Rule,
-		ruleIndex: number,
-		forceReplace: boolean = false
-	): Promise<void> {
-		const render = this.viewRenders.get(view);
-		if (!render || !this.isCurrentRender(view, render) || render.mode !== 'preview' ||
-			!contentText.trim() || !rule.sectionHeaderText?.trim()) return;
-		let requests = this.sectionRenders.get(view);
-		if (!requests) this.sectionRenders.set(view, requests = new Map());
-		const previous = requests.get(ruleIndex);
-		if (previous && !forceReplace) return;
-		if (previous) render.component.removeChild(previous);
-		const component = render.component.addChild(new Component());
-		requests.set(ruleIndex, component);
-		let group: HTMLElementWithComponent | undefined;
-		let currentHeading: HTMLElement | undefined;
-		let attempt: Component | undefined;
-		let disposed = false;
-		const valid = () => !disposed && this.isCurrentRender(view, render) && requests!.get(ruleIndex) === component;
-		const clear = () => {
-			if (attempt) component.removeChild(attempt);
-			attempt = undefined;
-			group?.remove();
-			group = undefined;
-			currentHeading = undefined;
-		};
-		const observer = new MutationObserver(() => { void place(); });
-		component.register(() => {
-			disposed = true;
-			observer.disconnect();
-			clear();
-			if (requests!.get(ruleIndex) === component) requests!.delete(ruleIndex);
-		});
-		const place = async (): Promise<void> => {
-			if (!valid()) { component.unload(); return; }
-			const container = view.previewMode?.containerEl;
-			const heading = container && view.containerEl.contains(container)
-				? this.findPreviewSectionTarget(container, rule) : null;
-			if (!heading || this.isHeadingCollapsed(heading)) { clear(); return; }
-			if (group && currentHeading === heading && container.contains(group)) return;
-			clear();
-			const anchor = heading.parentElement || heading;
-			let parent: HTMLElement | null = anchor;
-			let before: Node | null = null;
-			if (rule.sectionHeaderPlacement === 'bottom') {
-				const end = this.getPreviewSectionEnd(heading, this.getSectionHeaderLevelNumber(rule));
-				const previous = end?.previousSibling;
-				if (previous?.instanceOf(HTMLElement) && previous !== anchor) parent = previous;
-				else { parent = end ? end.parentElement : anchor.parentElement; before = end; }
-			} else if (anchor === heading) {
-				parent = anchor.parentElement;
-				before = anchor.nextSibling;
-			}
-			if (!parent || !container.contains(parent)) return;
-			const element = view.containerEl.ownerDocument.createElement('div') as HTMLElementWithComponent;
-			element.className = `${CSS_DYNAMIC_CONTENT_ELEMENT} ${CSS_SECTION_HEADER_GROUP_ELEMENT}`;
-			this.setSectionHeaderDataset(element, rule, ruleIndex);
-			element.dataset.sourcePath = render.path;
-			attempt = component.addChild(new Component());
-			const rendering = attempt;
-			element.component = component;
-			group = element;
-			currentHeading = heading;
-			parent.insertBefore(element, before);
-			try {
-				await MarkdownRenderer.render(this.app, contentText, element, render.path, rendering);
-				if (!valid()) { component.unload(); return; }
-				if (attempt !== rendering) return;
-				if (!container.contains(heading) || !container.contains(element) || this.isHeadingCollapsed(heading)) {
-					clear();
-					return;
-				}
-				this.attachInternalLinkHandlers(element, render.path, rendering);
-			} catch (error) {
-				if (attempt !== rendering) return;
-				console.error('VirtualContent: Error rendering section header content:', error);
-				// Stop observing on failure to avoid a mutation-driven retry loop.
-				component.unload();
-			}
-		};
-		observer.observe(view.containerEl, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'aria-expanded'] });
-		await place();
-	}
-
-	/**
-	 * Renders combined Markdown content and injects it into the specified location in the view.
-	 * @param view The MarkdownView to inject content into.
-	 * @param combinedContentText The combined Markdown string to render.
-	 * @param renderLocation Specifies whether to render in the header or footer.
-	 * @param renderAboveProperties For header content, whether to render above properties section.
-	 * @param renderAboveBacklinks For footer content, whether to render above backlinks section.
-	 * @returns The rendered HTMLElement if injection is deferred (for preview mode), otherwise null.
-	 */
-	private async renderAndInjectGroupedContent(
-		view: MarkdownView,
-		text: string,
-		location: RenderLocation,
-		aboveProperties = false,
-		aboveBacklinks = false
-	): Promise<void> {
-		const render = this.viewRenders.get(view);
-		if (!render || !this.isCurrentRender(view, render) || !text.trim()) return;
-		const header = location === RenderLocation.Header;
-		const component = new Component();
-		render.component.addChild(component);
-		let group: HTMLElementWithComponent | undefined;
-		let timer: number | undefined;
-		let disposed = false;
-		let attempt: Component | undefined;
-		const valid = () => !disposed && this.isCurrentRender(view, render);
-		const observer = new MutationObserver(() => { void place(); });
-		component.register(() => {
-			disposed = true;
-			observer.disconnect();
-			if (timer !== undefined) window.clearTimeout(timer);
-			group?.remove();
-		});
-
-		const renderContent = async (retry = false): Promise<void> => {
-			if (!valid() || !group) return;
-			try {
-				if (attempt) component.removeChild(attempt);
-				attempt = component.addChild(new Component());
-				await MarkdownRenderer.render(this.app, text, group, render.path, attempt);
-				if (!valid()) { component.unload(); return; }
-				this.attachInternalLinkHandlers(group, render.path, attempt);
-			} catch (error) {
-				if (!valid()) { component.unload(); return; }
-				console.error('VirtualContent: Failed to render content', error);
-				if (!retry) {
-					timer = window.setTimeout(() => {
-						if (!valid() || !group) return;
-						group.empty();
-						void renderContent(true);
-					}, 2000);
-				}
-			}
-		};
-
-		const place = async (): Promise<void> => {
-			if (!valid()) { component.unload(); return; }
-			if (group) return;
-			const preview = render.mode === 'preview';
-			const root = preview ? view.previewMode?.containerEl : view.containerEl.querySelector<HTMLElement>('.markdown-source-view.mod-cm6');
-			if (!root || !view.containerEl.contains(root)) return;
-			// Never borrow a destination from a nested note or rendered virtual content.
-			const find = (selector: string): HTMLElement | undefined => Array.from(root.querySelectorAll<HTMLElement>(selector)).find(el => {
-				for (let parent: HTMLElement | null = el; parent && parent !== root; parent = parent.parentElement) {
-					if (parent.matches('.markdown-embed, .internal-embed, .' + CSS_DYNAMIC_CONTENT_ELEMENT)) return false;
-				}
-				return true;
-			});
-			let target = header && aboveProperties ? find(SELECTOR_METADATA_CONTAINER) :
-				!header && aboveBacklinks ? find(SELECTOR_EMBEDDED_BACKLINKS) : undefined;
-			let before = !!target;
-			if (!target) {
-				target = find(preview ? (header ? SELECTOR_PREVIEW_HEADER_AREA : SELECTOR_PREVIEW_FOOTER_AREA) :
-					(header ? SELECTOR_LIVE_PREVIEW_CONTENT_CONTAINER : SELECTOR_EDITOR_SIZER));
-				before = !preview && header;
-			}
-			if (!target || (before && !target.parentElement)) return;
-			group = view.containerEl.ownerDocument.createElement('div') as HTMLElementWithComponent;
-			group.className = `${CSS_DYNAMIC_CONTENT_ELEMENT} ${header ? CSS_HEADER_GROUP_ELEMENT : CSS_FOOTER_GROUP_ELEMENT} ${header ? CSS_HEADER_RENDERED_CONTENT : CSS_FOOTER_RENDERED_CONTENT}`;
-			if (header && aboveProperties) group.classList.add('virtual-footer-above-properties');
-			if (!header && aboveBacklinks) group.classList.add(CSS_ABOVE_BACKLINKS);
-			group.component = component;
-			if (before) target.parentElement!.insertBefore(group, target);
-			else target.appendChild(group);
-			observer.disconnect();
-			await renderContent();
-		};
-		// Observe first, then check immediately: the target may already exist.
-		observer.observe(view.containerEl, { childList: true, subtree: true });
-		await place();
-	}
-
-	/**
-	 * Applies CSS classes to adjust CodeMirror (Live Preview) layout for footer content.
-	 * @param view The MarkdownView in Live Preview mode.
-	 */
 	private computeFooterBottomPaddingPx(containerHeight: number): number {
 		const rawPadding = Math.round(containerHeight * VIRTUAL_FOOTER_BOTTOM_PADDING_RATIO);
 		return Math.max(VIRTUAL_FOOTER_BOTTOM_PADDING_MIN, Math.min(VIRTUAL_FOOTER_BOTTOM_PADDING_MAX, rawPadding));
 	}
 
 	private applyFooterBottomPadding(view: MarkdownView): void {
+		if (this.footerPaddingObservers.has(view)) return;
 		const updatePadding = () => {
 			const containerHeight = view.containerEl.clientHeight;
 			if (!containerHeight) {
@@ -2067,13 +1264,9 @@ export default class VirtualFooterPlugin extends Plugin {
 		};
 
 		updatePadding();
-		if (!this.footerPaddingObservers.has(view)) {
-			const observer = new ResizeObserver(() => {
-				updatePadding();
-			});
-			observer.observe(view.containerEl);
-			this.footerPaddingObservers.set(view, observer);
-		}
+		const observer = new ResizeObserver(updatePadding);
+		observer.observe(view.containerEl);
+		this.footerPaddingObservers.set(view, observer);
 	}
 
 	private removeFooterBottomPadding(view: MarkdownView): void {
@@ -2090,127 +1283,30 @@ export default class VirtualFooterPlugin extends Plugin {
 	 * @param view The MarkdownView in Live Preview mode.
 	 */
 	private applyLivePreviewFooterStyles(view: MarkdownView): void {
-		const contentEl = view.containerEl.querySelector<HTMLDivElement>(SELECTOR_EDITOR_CONTENT_AREA);
-		const containerEl = view.containerEl.querySelector<HTMLDivElement>(SELECTOR_EDITOR_CONTENT_CONTAINER_PARENT);
-		contentEl?.classList.add(CSS_VIRTUAL_FOOTER_CM_PADDING);
-		containerEl?.classList.add(CSS_VIRTUAL_FOOTER_REMOVE_FLEX);
-		this.livePreviewFooterStyleApplied.set(view, true);
-
-		// Keep Live Preview bottom spacing stable even when Obsidian rewrites inline styles.
-		if (contentEl) {
-			const observedContentEl = contentEl as HTMLDivElement & { observer?: MutationObserver };
-			const expectedPadding = 'var(--p-spacing)';
-			const enforcePadding = () => {
-				const currentPadding = contentEl.style.getPropertyValue('padding-bottom');
-				const currentPriority = contentEl.style.getPropertyPriority('padding-bottom');
-				if (currentPadding !== expectedPadding || currentPriority !== 'important') {
-					contentEl.style.setProperty('padding-bottom', expectedPadding, 'important');
-				}
-			};
-
-			enforcePadding();
-			
-			// Watch for style mutations and reapply if needed.
-			observedContentEl.observer?.disconnect();
-			const observer = new MutationObserver(() => {
-				enforcePadding();
-			});
-			
-			observer.observe(contentEl, { attributes: true, attributeFilter: ['style'] });
-
-			// Store observer so it can be disconnected during cleanup.
-			observedContentEl.observer = observer;
-		}
-	}
-
-	/**
-	 * Removes CSS classes used for Live Preview footer layout adjustments.
-	 * @param viewOrContainer The MarkdownView or a specific HTMLElement container.
-	 */
-	private removeLivePreviewFooterStyles(viewOrContainer: MarkdownView | HTMLElement): void {
-		const container = viewOrContainer instanceof MarkdownView ? viewOrContainer.containerEl : viewOrContainer;
-		const contentEl = container.querySelector<HTMLDivElement>(SELECTOR_EDITOR_CONTENT_AREA);
-		const containerEl = container.querySelector<HTMLDivElement>(SELECTOR_EDITOR_CONTENT_CONTAINER_PARENT);
-		const view = viewOrContainer instanceof MarkdownView ? viewOrContainer : null;
-		if (view && !this.livePreviewFooterStyleApplied.get(view)) {
-			return;
-		}
-		contentEl?.classList.remove(CSS_VIRTUAL_FOOTER_CM_PADDING);
-		containerEl?.classList.remove(CSS_VIRTUAL_FOOTER_REMOVE_FLEX);
-
-		// Restore native-like bottom spacing instead of clearing it entirely.
-		if (contentEl) {
-			const observedContentEl = contentEl as HTMLDivElement & { observer?: MutationObserver };
-			const containerHeight = container.clientHeight;
-			if (containerHeight > 0) {
-				contentEl.style.setProperty('padding-bottom', `${this.computeFooterBottomPaddingPx(containerHeight)}px`);
-			} else {
-				contentEl.style.removeProperty('padding-bottom');
-			}
-			if (observedContentEl.observer) {
-				observedContentEl.observer.disconnect();
-				delete observedContentEl.observer;
-			}
-		}
-		if (view) {
-			this.livePreviewFooterStyleApplied.delete(view);
-		}
-	}
-
-	/**
-	 * Removes all plugin-injected DOM elements from a given container.
-	 * @param containerEl The HTMLElement to search within.
-	 */
-	private async removeInjectedContentDOM(containerEl: HTMLElement, preserveSectionHeader: boolean = false): Promise<void> {
-		containerEl.querySelectorAll(`.${CSS_DYNAMIC_CONTENT_ELEMENT}`).forEach(el => {
-			if (preserveSectionHeader && el.classList.contains(CSS_SECTION_HEADER_GROUP_ELEMENT)) {
-				return;
-			}
-			const componentHolder = el as HTMLElementWithComponent;
-			if (componentHolder.component) {
-				componentHolder.component.unload(); // Unload associated Obsidian component
-			}
-			el.remove(); // Remove the element from DOM
-		});
-	}
-
-	/**
-	 * Removes all dynamic content, styles, and observers associated with a specific view.
-	 * @param view The MarkdownView to clean up.
-	 */
-	private async removeDynamicContentFromView(view: MarkdownView, preserveSectionHeader: boolean = false): Promise<void> {
-		this.cancelViewRender(view);
+		const content = this.findOwned(view.containerEl, SELECTOR_EDITOR_CONTENT_AREA);
+		const container = this.findOwned(view.containerEl, SELECTOR_EDITOR_CONTENT_CONTAINER_PARENT);
+		const previous = this.editorStyles.get(view);
+		if (previous && previous.content === content && previous.container === container) return;
 		this.removeLivePreviewFooterStyles(view);
-		this.removeFooterBottomPadding(view);
-		await this.removeInjectedContentDOM(view.containerEl, preserveSectionHeader);
-
-		// Disconnect embed observer for this view
-		const embedObserver = this.embedObservers.get(view);
-		if (embedObserver) {
-			embedObserver.disconnect();
-			this.embedObservers.delete(view);
-		}
-		const embedRefreshTimeout = this.embedRefreshTimeouts.get(view);
-		if (embedRefreshTimeout) {
-			window.clearTimeout(embedRefreshTimeout);
-			this.embedRefreshTimeouts.delete(view);
-		}
+		if (!content || !container) return;
+		content.classList.add(CSS_VIRTUAL_FOOTER_CM_PADDING);
+		container.classList.add(CSS_VIRTUAL_FOOTER_REMOVE_FLEX);
+		this.editorStyles.set(view, { content, container });
 	}
 
-	/**
-	 * Clears dynamic content from all currently open Markdown views.
-	 * Typically used during plugin unload or when global settings change significantly.
-	 */
-	private clearAllViewsDynamicContent(): void {
-		this.app.workspace.getLeavesOfType('markdown').forEach(leaf => {
-			if (leaf.view instanceof MarkdownView) {
-				void this.removeDynamicContentFromView(leaf.view);
-			}
-		});
-		// Also clear sidebar
-		this.lastSidebarContent = null;
-		this.lastSeparateTabContents.clear();
-		this.updateAllSidebarViews();
+	private removeLivePreviewFooterStyles(view: MarkdownView): void {
+		const previous = this.editorStyles.get(view);
+		if (!previous) return;
+		previous.content.classList.remove(CSS_VIRTUAL_FOOTER_CM_PADDING);
+		previous.container.classList.remove(CSS_VIRTUAL_FOOTER_REMOVE_FLEX);
+		this.editorStyles.delete(view);
+	}
+
+	private stopEmbedObserver(view: MarkdownView): void {
+		this.embedObservers.get(view)?.disconnect();
+		this.embedObservers.delete(view);
+		window.clearTimeout(this.embedRefreshTimeouts.get(view));
+		this.embedRefreshTimeouts.delete(view);
 	}
 
 	/**
@@ -2218,8 +1314,8 @@ export default class VirtualFooterPlugin extends Plugin {
 	 * @param filePath The path of the file to check against rules.
 	 * @returns A promise that resolves to an array of objects, each containing an applicable rule and its content.
 	 */
-	private async _getApplicableRulesAndContent(filePath: string): Promise<Array<{ rule: Rule; contentText: string; index: number }>> {
-		const allApplicable: Array<{ rule: Rule; contentText: string; index: number }> = [];
+	private async _getApplicableRulesAndContent(filePath: string): Promise<Match[]> {
+		const allApplicable: Match[] = [];
 		const abstractFile = this.app.vault.getAbstractFileByPath(filePath);
 
 		if (!(abstractFile instanceof TFile)) {
@@ -2308,7 +1404,7 @@ export default class VirtualFooterPlugin extends Plugin {
 		} else if (rule.path === "/") { // Matches root folder
 			return ruleRecursive ? true : (file.parent?.isRoot() ?? false);
 		} else {
-			let normalizedRuleFolderPath = rule.path.endsWith('/') ? rule.path.slice(0, -1) : rule.path;
+			const normalizedRuleFolderPath = rule.path.endsWith('/') ? rule.path.slice(0, -1) : rule.path;
 			if (ruleRecursive) {
 				return file.path.startsWith(normalizedRuleFolderPath + '/');
 			} else {
@@ -2401,7 +1497,7 @@ export default class VirtualFooterPlugin extends Plugin {
 	 */
 	private async _checkDataviewMatch(file: TFile, query: string): Promise<boolean> {
 		// Check if dataview plugin exists
-		// @ts-ignore - Access plugins using bracket notation
+		// @ts-expect-error - Access plugins using bracket notation
 		const dataviewPlugin = this.app.plugins.plugins?.dataview;
 		if (!dataviewPlugin) {
 			console.warn("VirtualFooter: Dataview plugin is required for dataview rules but is not installed or enabled.");
@@ -2471,12 +1567,12 @@ export default class VirtualFooterPlugin extends Plugin {
 	 * @param component The Obsidian Component associated with this content, for event registration.
 	 */
 	public attachInternalLinkHandlers(container: HTMLElement, sourcePath: string, component: Component): void {
-		// If in reading view, do nothing, as the default behavior is fine
-		if (container.closest(".markdown-reading-view")) return;
+		// A group may move between Reading View and Live Preview without remounting.
+		const useNativeLinks = (event: MouseEvent) => event.defaultPrevented || !!container.closest('.markdown-reading-view');
 
 		// Handle left-click on internal links and external file links
 		component.registerDomEvent(container, 'click', (event: MouseEvent) => {
-			if (event.button !== 0) return; // Only handle left-clicks
+			if (event.button !== 0 || useNativeLinks(event)) return; // Only handle left-clicks
 			const target = event.target as HTMLElement;
 			
 			const linkElement = target.closest('a.internal-link') as HTMLAnchorElement;
@@ -2500,7 +1596,7 @@ export default class VirtualFooterPlugin extends Plugin {
 
 		// Handle middle-click (auxclick) on internal links to open in a new pane
 		component.registerDomEvent(container, 'auxclick', (event: MouseEvent) => {
-			if (event.button !== 1) return; // Only handle middle-clicks
+			if (event.button !== 1 || useNativeLinks(event)) return; // Only handle middle-clicks
 			const target = event.target as HTMLElement;
 			const linkElement = target.closest('a.internal-link') as HTMLAnchorElement;
 			if (linkElement) {
@@ -2806,12 +1902,14 @@ export default class VirtualFooterPlugin extends Plugin {
 		// Ensure all rules are normalized before saving
 		this.settings.rules.forEach(rule => this.normalizeRule(rule));
 		await this.saveData(this.settings);
+		if (this.disposed) return;
 		this.registerDynamicViews(); // Re-register views in case names/rules changed
-		this.handleActiveViewChange(); // Refresh views to apply changes
+		this.scheduleRefresh(true);
 	}
 
 	async activateView(viewId: string) {
-		this.app.workspace.detachLeavesOfType(viewId);
+		const existing = this.app.workspace.getLeavesOfType(viewId)[0];
+		if (existing) return this.app.workspace.revealLeaf(existing);
 
 		const leaf = this.app.workspace.getRightLeaf(true);
 		if (leaf) {
@@ -2834,30 +1932,17 @@ export default class VirtualFooterPlugin extends Plugin {
 	}
 
 	private updateAllSidebarViews() {
-		const leaves = this.app.workspace.getLeavesOfType(VIRTUAL_CONTENT_VIEW_TYPE);
-		for (const leaf of leaves) {
-			if (leaf.view instanceof VirtualContentView) {
-				leaf.view.update();
-			}
-		}
-		this.settings.rules.forEach((rule, index) => {
-			if (rule.renderLocation === RenderLocation.Sidebar && rule.showInSeparateTab) {
-				const viewId = this.getSeparateViewId(index);
-				const separateLeaves = this.app.workspace.getLeavesOfType(viewId);
-				for (const leaf of separateLeaves) {
-					if (leaf.view instanceof VirtualContentView) {
-						leaf.view.update();
-					}
-				}
-			}
+		// Include separate tabs whose rule has just been deleted or moved.
+		this.app.workspace.iterateAllLeaves(leaf => {
+			if (leaf.view instanceof VirtualContentView) leaf.view.update();
 		});
 	}
 
-	public getLastSidebarContent(): { content: string, sourcePath: string } | null {
+	public getLastSidebarContent(): SidebarContent | null {
 		return this.lastSidebarContent;
 	}
 
-	public getSeparateTabContent(viewId: string): { content: string, sourcePath: string } | null {
+	public getSeparateTabContent(viewId: string): SidebarContent | null {
 		return this.lastSeparateTabContents.get(viewId) || null;
 	}
 
@@ -2865,23 +1950,18 @@ export default class VirtualFooterPlugin extends Plugin {
 		return `${VIRTUAL_CONTENT_SEPARATE_VIEW_TYPE_PREFIX}${ruleIndex}`;
 	}
 
+	private registeredSidebarIds = new Set<string>();
+
 	private registerDynamicViews() {
 		this.settings.rules.forEach((rule, index) => {
 			if (rule.renderLocation === RenderLocation.Sidebar && rule.showInSeparateTab) {
 				const viewId = this.getSeparateViewId(index);
-				const tabName = rule.sidebarTabName?.trim() ? `Virtual Content: ${rule.sidebarTabName}` : `Virtual Content: Rule ${index + 1}`;
-
-				try {
-					this.registerView(
-						viewId,
-						(leaf) => new VirtualContentView(leaf, this, viewId, tabName, () => this.getSeparateTabContent(viewId))
-					);
-				} catch {
-					// Calling `this.registerView` when the view already exists, the following error occurs.
-					// This error doesn't need special handling, but if it is left unhandled, the Settings UI will not update properly.
-
-					// console.error(error) // `Error: Attempting to register an existing view type "virtual-content-separate-view-1"`
-				}
+				if (this.registeredSidebarIds.has(viewId)) return;
+				this.registerView(viewId, leaf => {
+					const name = this.settings.rules[index]?.sidebarTabName?.trim() || 'Rule ' + (index + 1);
+					return new VirtualContentView(leaf, this, viewId, 'Virtual Content: ' + name, () => this.getSeparateTabContent(viewId));
+				});
+				this.registeredSidebarIds.add(viewId);
 			}
 		});
 	}
@@ -3517,10 +2597,15 @@ class VirtualFooterSettingTab extends PluginSettingTab {
 	private getAvailablePropertyNames(): Set<string> {
 		if (this.allPropertyNamesCache) return this.allPropertyNamesCache;
 
-		// @ts-ignore - getFrontmatterPropertyKeys is an undocumented API, but widely used.
+		// @ts-expect-error - getFrontmatterPropertyKeys is an undocumented API, but widely used.
 		const keys = this.app.metadataCache.getFrontmatterPropertyKeys?.() || [];
 		this.allPropertyNamesCache = new Set(keys);
 		return this.allPropertyNamesCache;
+	}
+
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		await super.setControlValue(key, value);
+		this.plugin.scheduleRefresh(true);
 	}
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
@@ -3534,7 +2619,7 @@ class VirtualFooterSettingTab extends PluginSettingTab {
 			},
 			{
 				name: 'Refresh on focus change',
-				desc: 'If enabled, virtual content will refresh when switching files. This can cause a slight flicker but ensures immediate updates.',
+				desc: 'If enabled, virtual content rules are checked when the focused pane changes.',
 				control: { type: 'toggle', key: 'refreshOnFileOpen' },
 			},
 			{

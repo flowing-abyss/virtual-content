@@ -38,3 +38,9 @@
 .markdown-preview-view .el-table > .virtual-footer-section-header-group {
     margin-top: var(--p-spacing);
 }
+
+/* CodeMirror writes its own inline bottom padding. Only override it while
+   this editor has a virtual footer, leaving the inline value intact. */
+.markdown-source-view.mod-cm6 .cm-content.virtual-footer-cm-padding {
+    padding-bottom: var(--p-spacing) !important;
+}
