@@ -1,6 +1,7 @@
 import { Destination, Group, RenderHost } from './render';
 import {
 	App,
+	CachedMetadata,
 	Plugin,
 	PluginSettingTab,
 	Setting,
@@ -152,12 +153,18 @@ interface VirtualFooterSettings {
 	debugEmbedCanvas?: boolean;
 }
 
-type Match = { rule: Rule; contentText: string; index: number };
+type Candidate = { rule: Rule; index: number };
+type Match = Candidate & {
+	contentText: string;
+	template?: { file: TFile; mtime: number; size: number };
+};
 type SidebarContent = { content: string; sourcePath: string; revision?: number };
 type EmbedContext = 'embed' | 'canvas' | 'popover';
 
 interface ViewRender {
 	pending?: Promise<Match[]>;
+	candidates?: Candidate[];
+	matches?: Match[];
 	host: RenderHost;
 	file: TFile;
 	mode: unknown;
@@ -235,6 +242,8 @@ const SELECTOR_METADATA_CONTAINER = '.metadata-container'; // Target for positio
 
 const VIRTUAL_CONTENT_VIEW_TYPE = 'virtual-content-view';
 const VIRTUAL_CONTENT_SEPARATE_VIEW_TYPE_PREFIX = 'virtual-content-separate-view-';
+// Limit checks for follow-up writes during note creation. No polling or delayed render.
+const NEW_NOTE_WINDOW_MS = 10_000;
 
 function normalizeBoolean(value: unknown, fallback: boolean): boolean {
 	if (typeof value === 'boolean') return value;
@@ -386,6 +395,8 @@ export default class VirtualFooterPlugin extends Plugin {
 	private viewRenders = new Map<MarkdownView, ViewRender>();
 	private embedRenders = new Map<HTMLElement, EmbedRender>();
 	private metadataRevisions = new WeakMap<TFile, number>();
+	private newNotes = new WeakMap<TFile, number>();
+	private awaitingIndex = new WeakSet<TFile>();
 	private sidebarRequest = 0;
 	private disposed = false;
 	private refreshQueued = false;
@@ -470,6 +481,39 @@ export default class VirtualFooterPlugin extends Plugin {
 		return this.settings.refreshOnMetadataChange ? this.metadataRevisions.get(file) : undefined;
 	}
 
+	private isNewNote(file: TFile): boolean {
+		const until = this.newNotes.get(file);
+		if (until === undefined) return false;
+		if (performance.now() <= until) return true;
+		this.newNotes.delete(file);
+		return false;
+	}
+
+	private selectViewRules(file: TFile, cache: CachedMetadata | null): Candidate[] {
+		// A new note can start with an indexed placeholder. Allow one more
+		// index after a slow command or an input prompt, without polling.
+		if (!cache || (!cache.frontmatter && !cache.tags?.length && this.isNewNote(file))) {
+			this.awaitingIndex.add(file);
+		}
+		return this.selectRules(file, cache, true);
+	}
+
+	private checkInitialMetadata(file: TFile, cache: CachedMetadata): void {
+		// The first index can describe an empty note or the unexpanded template.
+		// Wait for an actual change in rule selection before doing any async work.
+		let next: Candidate[] | undefined;
+		for (const [view, render] of this.viewRenders) {
+			const previous = render.candidates;
+			if (render.file !== file || !previous || !this.isCurrentRender(view, render)) continue;
+			next ??= this.selectViewRules(file, cache);
+			if (next.length === previous.length && next.every(({ index }, i) => previous[i].index === index)) continue;
+			// A first, empty index may only have resolved a negated condition.
+			if (cache.frontmatter || cache.tags?.length) this.newNotes.delete(file);
+			// Supersede stale reads, but keep the host and all unchanged groups.
+			void this._processView(view, true, next);
+		}
+	}
+
 	private logEmbedCanvasDebug(message: string, data?: Record<string, unknown>): void {
 		if (!this.settings.debugEmbedCanvas) {
 			return;
@@ -525,12 +569,19 @@ export default class VirtualFooterPlugin extends Plugin {
 			if (this.settings.refreshOnFileOpen) refresh();
 		}));
 
-		this.registerEvent(this.app.metadataCache.on('changed', file => {
-			if (this.settings.refreshOnMetadataChange && (
+		this.registerEvent(this.app.metadataCache.on('changed', (file, data, cache) => {
+			// A stale index of the empty file must not settle a pending non-empty write.
+			if (!this.settings.refreshOnMetadataChange && data === '' && file.stat.size > 0) return;
+			const awaited = this.awaitingIndex.delete(file);
+			if (!this.settings.refreshOnMetadataChange) {
+				if (awaited || this.isNewNote(file)) this.checkInitialMetadata(file, cache);
+				return;
+			}
+			if (
 				file === this.getActiveFileForVirtualContent() ||
 				Array.from(this.viewRenders.values()).some(render => render.file === file) ||
 				Array.from(this.embedRenders.values()).some(render => render.host.path === file.path)
-			)) {
+			) {
 				// A layout notification can arrive after mtime changes but before indexing finishes.
 				this.metadataRevisions.set(file, (this.metadataRevisions.get(file) ?? 0) + 1);
 				this.scheduleRefresh(true);
@@ -544,7 +595,13 @@ export default class VirtualFooterPlugin extends Plugin {
 			}
 		};
 		this.registerEvent(this.app.vault.on('modify', sourceChanged));
-		this.registerEvent(this.app.vault.on('create', sourceChanged));
+		this.registerEvent(this.app.vault.on('create', file => {
+			// Obsidian also emits create for existing files during vault startup.
+			if (this.initialLayoutReadyProcessed && file instanceof TFile && file.extension === 'md') {
+				this.newNotes.set(file, performance.now() + NEW_NOTE_WINDOW_MS);
+			}
+			sourceChanged(file);
+		}));
 		this.registerEvent(this.app.vault.on('delete', sourceChanged));
 		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
 			sourceChanged(file, oldPath);
@@ -1003,7 +1060,7 @@ export default class VirtualFooterPlugin extends Plugin {
 		return render;
 	}
 
-	private async _processView(view: MarkdownView, refreshAll = false): Promise<void> {
+	private async _processView(view: MarkdownView, refreshAll = false, candidates?: Candidate[]): Promise<void> {
 		if (this.disposed || !view.file) return;
 		let render = this.viewRenders.get(view);
 		if (!render || !this.isCurrentRender(view, render) || render.revision !== this.revision(view.file)) {
@@ -1015,20 +1072,34 @@ export default class VirtualFooterPlugin extends Plugin {
 		render.mode = mode;
 		render.source = source;
 		const request = ++host.request;
-		const active = () => this.app.workspace.getActiveViewOfType(MarkdownView) === view;
-		const sidebarRequest = active() ? ++this.sidebarRequest : undefined;
+		const active = this.app.workspace.getActiveViewOfType(MarkdownView) === view;
+		const sidebarRequest = active ? ++this.sidebarRequest : undefined;
 		// Layout events must not starve a slow lookup. Explicit invalidations
 		// (settings, metadata or template events) always start a new one.
-		if (refreshAll || !render.pending) render.pending = this._getApplicableRulesAndContent(host.path);
+		if (refreshAll || !render.pending) {
+			candidates ??= this.selectViewRules(render.file, this.app.metadataCache.getFileCache(render.file));
+			render.candidates = candidates;
+			if (refreshAll || !render.matches || !this.canReuseMatches(render.matches, candidates)) {
+				render.matches = undefined;
+				render.pending = this._getApplicableRulesAndContent(host.path, candidates);
+			}
+		}
 		const pending = render.pending;
-		const matches = await pending.finally(() => {
-			if (render.pending === pending) render.pending = undefined;
-		});
-		if (request !== host.request || !this.isCurrentRender(view, render)) return;
-		const state = view.getState();
-		if (state.mode !== mode || state.source !== source) return;
+		if (pending) {
+			const matches = await pending.finally(() => {
+				if (render.pending === pending) render.pending = undefined;
+			});
+			if (request !== host.request || !this.isCurrentRender(view, render)) return;
+			const state = view.getState();
+			if (state.mode !== mode || state.source !== source) return;
+			render.matches = matches;
+		}
+		const matches = render.matches;
+		if (!matches) return;
 		const visible = popover ? matches.filter(({ rule }) => rule.showInPopover !== false) : matches;
-		if (sidebarRequest === this.sidebarRequest && active()) this.updateSidebar(host.path, visible, revision);
+		if (sidebarRequest === this.sidebarRequest && (!pending || this.app.workspace.getActiveViewOfType(MarkdownView) === view)) {
+			this.updateSidebar(host.path, visible, revision);
+		}
 
 		const editing = mode === 'source';
 		const enabled = mode === 'preview' || (editing && (!source || this.settings.renderInSourceMode));
@@ -1309,90 +1380,69 @@ export default class VirtualFooterPlugin extends Plugin {
 		this.embedRefreshTimeouts.delete(view);
 	}
 
-	/**
-	 * Determines which rules apply to a given file path and fetches their content.
-	 * @param filePath The path of the file to check against rules.
-	 * @returns A promise that resolves to an array of objects, each containing an applicable rule and its content.
-	 */
-	private async _getApplicableRulesAndContent(filePath: string): Promise<Match[]> {
-		const allApplicable: Match[] = [];
-		const abstractFile = this.app.vault.getAbstractFileByPath(filePath);
-
-		if (!(abstractFile instanceof TFile)) {
-			return []; // Not a valid file
-		}
-		const file: TFile = abstractFile;
-		let fileTags: string[] | null = null; // Lazily loaded
-		const fileCache = this.app.metadataCache.getFileCache(file);
-
-		// Pre-fetch tags if any tag-based rules exist and are enabled
-		const hasEnabledTagRule = this.settings.rules.some(r => r.enabled && (r.type === RuleType.Tag || r.type === RuleType.Multi));
-		if (hasEnabledTagRule && fileCache) {
-			const allTagsInFileWithHash = getAllTags(fileCache);
-			fileTags = allTagsInFileWithHash ? allTagsInFileWithHash.map(tag => tag.substring(1)) : [];
-		}
-
-		for (const [index, currentRule] of this.settings.rules.entries()) {
-			if (!currentRule.enabled) {
-				continue; // Skip disabled rules
-			}
-
-			let isMatch = false;
-
-			// --- Match by Folder ---
-			if (currentRule.type === RuleType.Folder) {
-				isMatch = this._checkFolderMatch(file, currentRule);
-			}
-			// --- Match by Tag ---
-			else if (currentRule.type === RuleType.Tag) {
-				isMatch = this._checkTagMatch(fileTags, currentRule);
-			}
-			// --- Match by Property ---
-			else if (currentRule.type === RuleType.Property) {
-				isMatch = this._checkPropertyMatch(fileCache?.frontmatter, currentRule);
-			}
-			// --- Match by Multi ---
-			else if (currentRule.type === RuleType.Multi) {
-				if (currentRule.conditions && currentRule.conditions.length > 0) {
-					const checkCondition = (condition: SubCondition): boolean => {
-						let result = false;
-						if (condition.type === 'folder') {
-							result = this._checkFolderMatch(file, condition);
-						} else if (condition.type === 'tag') {
-							result = this._checkTagMatch(fileTags, condition);
-						} else if (condition.type === 'property') {
-							result = this._checkPropertyMatch(fileCache?.frontmatter, condition);
-						}
-						
-						// Apply negation if specified
-						return condition.negated ? !result : result;
-					};
-
-					if (currentRule.multiConditionLogic === 'all') {
-						// ALL (AND) logic: every condition must be true
-						isMatch = currentRule.conditions.every(checkCondition);
-					} else {
-						// ANY (OR) logic: at least one condition must be true
-						isMatch = currentRule.conditions.some(checkCondition);
-					}
+	// Select local rules synchronously, before any file reads or Dataview queries.
+	private selectRules(file: TFile, cache: CachedMetadata | null, waitForIndex = false): Candidate[] {
+		const candidates: Candidate[] = [];
+		let tags: string[] | undefined;
+		const matches = (condition: Rule | SubCondition): boolean => {
+			let result: boolean;
+			if (condition.type === 'folder') {
+				result = this._checkFolderMatch(file, condition);
+			} else {
+				// Unknown metadata cannot satisfy a negated condition either.
+				if (!cache && waitForIndex) return false;
+				if (condition.type === 'tag') {
+					tags ??= cache ? (getAllTags(cache) ?? []).map(tag => tag.substring(1)) : [];
+					result = this._checkTagMatch(tags, condition);
+				} else {
+					result = this._checkPropertyMatch(cache?.frontmatter, condition);
 				}
 			}
-			// --- Match by Dataview Query ---
-			else if (currentRule.type === RuleType.Dataview) {
-				isMatch = await this._checkDataviewMatch(file, currentRule.dataviewQuery || '');
-			}
+			return condition.negated ? !result : result;
+		};
 
-			// Apply negation to the main rule if specified (for non-multi rules)
-			if (currentRule.type !== RuleType.Multi && currentRule.negated) {
-				isMatch = !isMatch;
+		for (const [index, rule] of this.settings.rules.entries()) {
+			if (!rule.enabled) continue;
+			if (rule.type === RuleType.Multi) {
+				const conditions = rule.conditions;
+				if (!conditions?.length) continue;
+				if (rule.multiConditionLogic === 'all' ? !conditions.every(matches) : !conditions.some(matches)) continue;
+			} else if (rule.type !== RuleType.Dataview && !matches(rule)) {
+				continue;
 			}
-
-			if (isMatch) {
-				const contentText = await this._fetchContentForRule(currentRule);
-				allApplicable.push({ rule: currentRule, contentText, index });
-			}
+			candidates.push({ rule, index });
 		}
-		return allApplicable;
+		return candidates;
+	}
+
+	// Keep only the last successful selection for this pane. A layout event can
+	// move the same widgets without re-reading their Markdown. Dataview queries
+	// may depend on other notes, so they still run on every normal refresh.
+	private canReuseMatches(previous: Match[], candidates: Candidate[]): boolean {
+		return previous.length === candidates.length && previous.every((match, i) => {
+			const { rule, index } = candidates[i];
+			if (match.index !== index || match.rule !== rule || rule.type === RuleType.Dataview) return false;
+			if (rule.contentSource !== ContentSource.File) return match.contentText === rule.footerText;
+			const template = match.template;
+			if (!template || !rule.footerFilePath) return false;
+			const file = this.app.vault.getFileByPath(rule.footerFilePath);
+			return file === template.file && file.stat.mtime === template.mtime && file.stat.size === template.size;
+		});
+	}
+
+	private async _getApplicableRulesAndContent(filePath: string, candidates?: Candidate[]): Promise<Match[]> {
+		const file = this.app.vault.getAbstractFileByPath(filePath);
+		if (!(file instanceof TFile)) return [];
+		const rules = candidates ?? this.selectRules(file, this.app.metadataCache.getFileCache(file));
+		const matches: Match[] = [];
+		for (const { rule, index } of rules) {
+			if (rule.type === RuleType.Dataview) {
+				const result = await this._checkDataviewMatch(file, rule.dataviewQuery || '');
+				if (rule.negated ? result : !result) continue;
+			}
+			matches.push(await this._fetchContentForRule(rule, index));
+		}
+		return matches;
 	}
 
 	private _checkFolderMatch(file: TFile, rule: { path?: string, recursive?: boolean }): boolean {
@@ -1537,27 +1587,24 @@ export default class VirtualFooterPlugin extends Plugin {
 		}
 	}
 
-	/**
-	 * Fetches the content for a given rule, either from direct text or from a specified file.
-	 * @param rule The rule for which to fetch content.
-	 * @returns A promise that resolves to the content string.
-	 */
-	private async _fetchContentForRule(rule: Rule): Promise<string> {
+	private async _fetchContentForRule(rule: Rule, index: number): Promise<Match> {
 		if (rule.contentSource === ContentSource.File && rule.footerFilePath) {
 			const file = this.app.vault.getAbstractFileByPath(rule.footerFilePath);
 			if (file instanceof TFile) {
 				try {
-					return await this.app.vault.cachedRead(file);
+					const { mtime, size } = file.stat;
+					const contentText = await this.app.vault.cachedRead(file);
+					return { rule, index, contentText, template: { file, mtime, size } };
 				} catch (error) {
 					console.error(`VirtualFooter: Error reading content file ${rule.footerFilePath}`, error);
-					return `<!-- Error reading content file: ${rule.footerFilePath} -->`; // Return error message in content
+					return { rule, index, contentText: `<!-- Error reading content file: ${rule.footerFilePath} -->` };
 				}
 			} else {
 				console.warn(`VirtualFooter: Content file not found for rule: ${rule.footerFilePath}`);
-				return `<!-- Content file not found: ${rule.footerFilePath} -->`; // Return warning in content
+				return { rule, index, contentText: `<!-- Content file not found: ${rule.footerFilePath} -->` };
 			}
 		}
-		return rule.footerText || ""; // Use direct text or empty string if not file
+		return { rule, index, contentText: rule.footerText || '' };
 	}
 
 	/**

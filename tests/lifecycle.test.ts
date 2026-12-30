@@ -15,6 +15,19 @@ const rule = (renderLocation = 'header', footerText = 'tabs') => ({
 	footerText,
 	renderLocation,
 });
+const daily = {
+	...rule(),
+	type: 'multi',
+	multiConditionLogic: 'all',
+	conditions: [
+		{ type: 'folder', path: 'daily', recursive: false },
+		{ type: 'tag', tag: 'periodic/day' },
+		{ type: 'property', propertyName: 'cssclasses', propertyValue: 'no-header', negated: true },
+	],
+	contentSource: 'file',
+	footerFilePath: 'template.md',
+};
+const day = '---\ntags: [periodic/day]\n---\n';
 
 async function setup(rules: object[] = [rule()]) {
 	const app = App.createConfigured__({ files: { 'a.md': '', 'b.md': '', 'template.md': 'first' } });
@@ -57,6 +70,7 @@ async function setup(rules: object[] = [rule()]) {
 		root.createDiv({ cls: 'markdown-source-view mod-cm6' }).innerHTML =
 			'<div class="cm-editor"><div class="cm-sizer"><div class="cm-contentContainer"><div class="cm-content"></div></div></div>';
 		view.load();
+		workspace.requestActiveLeafEvents.run();
 		return view;
 	}
 	const refresh = async () => {
@@ -137,6 +151,72 @@ test('file templates refresh all panes and file changes replace identical markdo
 	await refresh();
 	expect(renderer).toHaveBeenCalledTimes(5);
 	expect(renderer.mock.calls[4][3]).toBe('b.md');
+});
+
+test('stable layout and mode changes reuse the file template, but edits, invalidations and reopen read it again', async () => {
+	const { open, vault, refresh, renderer, plugin } = await setup([
+		{ ...rule(), contentSource: 'file', footerFilePath: 'template.md' },
+	]);
+	const read = vi.spyOn(vault, 'cachedRead');
+	const view = open();
+	await refresh();
+	const group = view.containerEl.querySelector(header)!;
+	for (let i = 0; i < 100; i++) await refresh();
+	vi.mocked(view.getState).mockReturnValue({ mode: 'source', source: false });
+	await refresh();
+	expect(read).toHaveBeenCalledTimes(1);
+	expect(renderer).toHaveBeenCalledTimes(1);
+	expect(view.containerEl.querySelector(header)).toBe(group);
+	plugin.scheduleRefresh(true);
+	await tick();
+	expect(read).toHaveBeenCalledTimes(2);
+	expect(view.containerEl.querySelector(header)).toBe(group);
+	await vault.modify(vault.getFileByPath('template.md')!, 'second');
+	await tick();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('second');
+	expect(read).toHaveBeenCalledTimes(3);
+	view.unload();
+	view.file = null;
+	open();
+	await refresh();
+	expect(read).toHaveBeenCalledTimes(4);
+});
+
+test('a failed template read can recover on the next layout and changing the path replaces the content', async () => {
+	const { open, vault, refresh, plugin } = await setup([
+		{ ...rule(), contentSource: 'file', footerFilePath: 'template.md' },
+	]);
+	await vault.create('alternate.md', 'other');
+	vi.spyOn(console, 'error').mockImplementation(() => {});
+	const read = vi.spyOn(vault, 'cachedRead').mockRejectedValueOnce(new Error('unavailable'));
+	const view = open();
+	await refresh();
+	await refresh();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+	await refresh();
+	expect(read).toHaveBeenCalledTimes(2);
+	plugin.settings.rules[0].footerFilePath = 'alternate.md';
+	await refresh();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('other');
+});
+
+test('a later index can add or remove a cached header on layout without replacing its sibling', async () => {
+	const { open, vault, refresh, app } = await setup([daily, rule('footer')]);
+	await vault.createFolder('daily');
+	const file = await vault.create('daily/test.md', day);
+	const view = open(file.path);
+	await refresh();
+	const widget = view.containerEl.querySelector(footer)!;
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+	app.metadataCache.setCache__(file.path, { frontmatter: { tags: ['periodic/day'], cssclasses: ['no-header'] } });
+	await tick();
+	expect(view.containerEl.querySelector(header)).toBeNull();
+	app.metadataCache.setCache__(file.path, { frontmatter: { tags: ['periodic/day'] } });
+	await tick();
+	expect(view.containerEl.querySelector(header)).toBeNull();
+	await refresh();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+	expect(view.containerEl.querySelector(footer)).toBe(widget);
 });
 
 test('sidebar retains the same render and isolates late completions', async () => {
@@ -293,6 +373,241 @@ test('metadata changes honor the setting and refresh a hidden matching view', as
 	await tick();
 	expect(renderer).toHaveBeenCalledTimes(count + 1);
 	expect(second.containerEl.querySelector(header)).toBe(other);
+});
+
+test.each([
+	['preview', ''],
+	['source', '<% "---" %>\ntags: <% tag %>\n<% "---" %>'],
+])('%s picks up a late daily template once without replacing the footer', async (mode, initial) => {
+	const { open, vault, refresh, renderer, app } = await setup([daily, rule('footer')]);
+	await vault.createFolder('daily');
+	const file = await vault.create('daily/today.md', initial);
+	const view = open(file.path, mode);
+	await refresh();
+	const original = view.containerEl.querySelector(footer)!;
+	expect(original).toBeTruthy();
+	expect(view.containerEl.querySelector(header)).toBeNull();
+	const read = vi.spyOn(vault, 'cachedRead');
+	app.metadataCache.setCache__(file.path, {});
+	await tick();
+	await vault.modify(file, day);
+	await tick();
+	const group = view.containerEl.querySelector(header);
+	expect(group?.textContent).toBe('first');
+	app.metadataCache.setCache__(file.path, { frontmatter: { tags: ['periodic/day'] } });
+	await tick();
+	await vault.modify(file, 'a later ordinary edit');
+	await tick();
+	expect(view.containerEl.querySelector(header)).toBe(group);
+	expect(view.containerEl.querySelector(footer)).toBe(original);
+	expect(renderer).toHaveBeenCalledTimes(2);
+	expect(read).toHaveBeenCalledTimes(1);
+});
+
+test('opening before indexing waits for negative conditions and updates just the panes for that file', async () => {
+	const { open, app, refresh, plugin, renderer } = await setup([
+		{ ...rule(), type: 'tag', tag: 'hidden', negated: true },
+		{ ...rule('footer'), type: 'property', propertyName: 'kind', propertyValue: 'day' },
+		rule('sidebar'),
+	]);
+	const left = open(), right = open('a.md', 'source'), other = open('b.md');
+	app.metadataCache.cache__.delete('a.md');
+	await refresh();
+	for (const view of [left, right]) expect(view.containerEl.querySelector(header)).toBeNull();
+	const group = other.containerEl.querySelector(header);
+	expect(group).toBeTruthy();
+	app.metadataCache.setCache__('a.md', { frontmatter: { tags: ['hidden'], kind: 'day' } });
+	await tick();
+	for (const view of [left, right]) {
+		expect(view.containerEl.querySelector(header)).toBeNull();
+		expect(view.containerEl.querySelector(footer)?.textContent).toBe('tabs');
+	}
+	expect(other.containerEl.querySelector(header)).toBe(group);
+	expect(plugin.getLastSidebarContent()?.sourcePath).toBe('b.md');
+	expect(renderer).toHaveBeenCalledTimes(3);
+	app.metadataCache.setCache__('a.md', {});
+	await tick();
+	expect(left.containerEl.querySelector(footer)).toBeTruthy();
+});
+
+test('indexing an empty new file can satisfy a negative rule before the actual template arrives', async () => {
+	const { open, vault, app, refresh } = await setup([
+		{ ...rule('footer'), type: 'property', propertyName: 'skip', negated: true },
+		daily,
+	]);
+	await vault.createFolder('daily');
+	const file = await vault.create('daily/test.md', '');
+	app.metadataCache.cache__.delete(file.path);
+	const view = open(file.path);
+	await refresh();
+	expect(view.containerEl.querySelector(footer)).toBeNull();
+	app.metadataCache.setCache__(file.path, {});
+	await tick();
+	const group = view.containerEl.querySelector(footer);
+	expect(group).toBeTruthy();
+	await vault.modify(file, day);
+	await tick();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+	expect(view.containerEl.querySelector(footer)).toBe(group);
+});
+
+test.each(['', 'Template placeholder'])('a late index of "%s" cannot consume the final write', async (initial) => {
+	const { open, vault, app, refresh, renderer } = await setup([daily]);
+	await vault.createFolder('daily');
+	const file = await vault.create('daily/test.md', initial);
+	app.metadataCache.cache__.delete(file.path);
+	const view = open(file.path);
+	await refresh();
+	file.stat.size = day.length;
+	vault.trigger('modify', file);
+	app.metadataCache.setCache__(file.path, {});
+	await tick();
+	expect(renderer).not.toHaveBeenCalled();
+	await vault.modify(file, day);
+	await tick();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+	expect(renderer).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+	{ initial: '', indexed: true },
+	{ initial: 'Template placeholder', indexed: true },
+	{ initial: 'Template placeholder', indexed: false },
+])('a slow first write needs only the vault index ($initial, indexed $indexed)', async ({ initial, indexed }) => {
+	const { open, vault, app, refresh, renderer, plugin } = await setup([
+		daily,
+		{ ...rule('sidebar', 'day'), type: 'tag', tag: 'periodic/day' },
+	]);
+	const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+	await vault.createFolder('daily');
+	const file = await vault.create('daily/test.md', initial);
+	if (!indexed) app.metadataCache.cache__.delete(file.path);
+	const view = open(file.path);
+	await refresh();
+	if (!indexed) {
+		app.metadataCache.setCache__(file.path, {});
+		await tick();
+	}
+	now.mockReturnValue(60_000);
+	await vault.modify(file, day);
+	await tick();
+	expect(plugin.getLastSidebarContent()?.content).toBe('day');
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+	expect(renderer).toHaveBeenCalledTimes(1);
+	app.metadataCache.setCache__(file.path, {});
+	await tick();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+});
+
+test('ordinary edits to an indexed note after creation respect the metadata setting', async () => {
+	const { open, vault, refresh } = await setup([daily]);
+	const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+	await vault.createFolder('daily');
+	const file = await vault.create('daily/test.md', day);
+	const view = open(file.path);
+	await refresh();
+	now.mockReturnValue(60_000);
+	await vault.modify(file, 'later edit');
+	await tick();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+});
+
+test('a late initial index supersedes pending content without affecting another file', async () => {
+	const { open, app, vault, refresh, renderer } = await setup([
+		{ ...rule(), contentSource: 'file', footerFilePath: 'template.md' },
+		{ ...rule('header', 'added'), type: 'property', propertyName: 'kind' },
+	]);
+	let release!: (text: string) => void;
+	const read = vi.spyOn(vault, 'cachedRead').mockImplementationOnce(() => new Promise(resolve => {
+		release = resolve;
+	}));
+	app.metadataCache.cache__.delete('a.md');
+	const view = open();
+	await refresh();
+	app.metadataCache.setCache__('a.md', { frontmatter: { kind: 'day' } });
+	await tick();
+	release('stale');
+	await tick();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first\n\nadded');
+	expect(renderer).toHaveBeenCalledTimes(1);
+	expect(read).toHaveBeenCalledTimes(2);
+	view.file = vault.getFileByPath('b.md');
+	app.metadataCache.setCache__('a.md', {});
+	await refresh();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('first');
+	expect(read).toHaveBeenCalledTimes(3);
+});
+
+test('unrelated or unchanged metadata never re-reads templates or resets nested widgets', async () => {
+	const { open, app, vault, refresh, renderer, plugin } = await setup([daily]);
+	await vault.createFolder('daily');
+	const file = await vault.create('daily/test.md', day);
+	const view = open(file.path);
+	await refresh();
+	const group = view.containerEl.querySelector(header)!;
+	const input = group.createEl('input');
+	input.value = 'draft';
+	const read = vi.spyOn(vault, 'cachedRead');
+	for (let i = 0; i < 50; i++) {
+		app.metadataCache.setCache__('b.md', {});
+		app.metadataCache.setCache__(file.path, { frontmatter: { tags: ['periodic/day'], score: i } });
+	}
+	await tick();
+	expect(view.containerEl.querySelector('input')).toBe(input);
+	expect(input.value).toBe('draft');
+	expect(renderer).toHaveBeenCalledTimes(1);
+	expect(read).not.toHaveBeenCalled();
+	plugin.unload();
+	app.metadataCache.setCache__(file.path, {});
+	await tick();
+	expect(view.containerEl.querySelector(header)).toBeNull();
+	expect(read).not.toHaveBeenCalled();
+});
+
+test('preserves ordered folder, multi-any, subtag and Dataview matches without repeating queries', async () => {
+	const { open, vault, app, refresh } = await setup([
+		{ ...rule('header', 'folder'), path: 'elsewhere', negated: true },
+		{ ...rule('header', 'disabled'), enabled: false },
+		{ ...rule('header', 'query'), type: 'dataview', dataviewQuery: 'included' },
+		{
+			...rule('header', 'multi'), type: 'multi', multiConditionLogic: 'any',
+			conditions: [{ type: 'folder', path: 'elsewhere' }, { type: 'tag', tag: 'periodic', includeSubtags: true }],
+		},
+		{ ...rule('header', 'inverse'), type: 'dataview', dataviewQuery: 'excluded', negated: true },
+	]);
+	const query = vi.fn(async (query: string, path: string) => ({
+		successful: true, value: { values: query === 'included' ? [{ path }] : [] },
+	}));
+	Object.assign(app.plugins.plugins, { dataview: { api: { query } } });
+	const file = await vault.create('note.md', day);
+	const view = open(file.path);
+	await refresh();
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('folder\n\nquery\n\nmulti\n\ninverse');
+	app.metadataCache.setCache__(file.path, { frontmatter: { tags: ['periodic/day'], reviewed: true } });
+	await tick();
+	expect(query).toHaveBeenCalledTimes(2);
+	query.mockResolvedValue({ successful: true, value: { values: [] } });
+	await refresh();
+	expect(query).toHaveBeenCalledTimes(4);
+	expect(view.containerEl.querySelector(header)?.textContent).toBe('folder\n\nmulti\n\ninverse');
+});
+
+test('explicit metadata refresh handles a template write once through the normal revision path', async () => {
+	const { open, vault, app, refresh, renderer, plugin } = await setup([daily]);
+	plugin.settings.refreshOnMetadataChange = true;
+	await vault.createFolder('daily');
+	const file = await vault.create('daily/test.md', '');
+	const view = open(file.path);
+	await refresh();
+	await vault.modify(file, day);
+	await tick();
+	const group = view.containerEl.querySelector(header);
+	expect(group).toBeTruthy();
+	expect(renderer).toHaveBeenCalledTimes(1);
+	app.metadataCache.setCache__(file.path, { frontmatter: { tags: ['periodic/day'] } });
+	await tick();
+	expect(view.containerEl.querySelector(header)).not.toBe(group);
+	expect(renderer).toHaveBeenCalledTimes(2);
 });
 
 test('layout bursts share pending reads and retain a rendering component until disposal', async () => {
